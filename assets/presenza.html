@@ -50,13 +50,31 @@
 <script>
 "use strict";
 // Le persone: pranzo, cena, dormire, macchina hanno un bit per giorno (bit 0 = oggi).
-let people = JSON.parse(document.getElementById("data").textContent).presenze;
+let people = [];
+// Il giorno in corso, dal server: comincia alle 10 del mattino, quindi fino alle 10 "oggi"
+// (la prima colonna) è ancora ieri e si vede chi è rimasto a dormire.
+let day = "";
+function setState(data) {
+  people = data.presenze;
+  day = data.giorno;
+}
+setState(JSON.parse(document.getElementById("data").textContent));
 const KINDS = [["pranzo", "P"], ["cena", "C"], ["dormire", "D"], ["macchina", "M"]];
 const DAY_NAMES = ["Dom", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab"];
 let busy = false;
 
+function isoDate(d) {
+  return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2);
+}
+
+// Prima delle 10 la prima colonna è il giorno prima: è passato, non si cambia più.
+function night(now) {
+  return isoDate(now) !== day;
+}
+
 // Oggi, dopo queste ore non si prenota più (come la pagina di app.py).
 function closedToday(kind, now) {
+  if (night(now)) return true;
   const min = now.getHours() * 60 + now.getMinutes();
   if (kind === "pranzo") return min >= 12 * 60;
   if (kind === "cena") return min >= 18 * 60 + 30;
@@ -78,9 +96,11 @@ function summary(now) {
     return label + " (" + here.length + "): " + names;
   };
   const h = now.getHours();
-  document.getElementById("pranzoAll").textContent = h < 15 ? line("pranzo", "Pranzo", true) : "";
-  document.getElementById("cenaAll").textContent = h >= 15 && h < 21 ? line("cena", "Cena", true) : "";
-  document.getElementById("dormireAll").textContent = h >= 21 ? line("dormire", "Dormire", true) : "";
+  // di notte, fino alle 10, chi è rimasto a dormire
+  const show = night(now) || h >= 21 ? "dormire" : h < 15 ? "pranzo" : "cena";
+  document.getElementById("pranzoAll").textContent = show === "pranzo" ? line("pranzo", "Pranzo", true) : "";
+  document.getElementById("cenaAll").textContent = show === "cena" ? line("cena", "Cena", true) : "";
+  document.getElementById("dormireAll").textContent = show === "dormire" ? line("dormire", "Dormire", true) : "";
   document.getElementById("macchinaAll").textContent = line("macchina", "Macchina", false);
 }
 
@@ -91,8 +111,8 @@ function render() {
   table.replaceChildren();
   const head = el("tr", {}, [el("th")]);
   for (let i = 0; i < 7; i++) {
-    const d = new Date(now);
-    d.setDate(d.getDate() + i);
+    const [y, m, dd] = day.split("-").map(Number);
+    const d = new Date(y, m - 1, dd + i);
     const th = el("th", { className: i === 0 ? "oggi" : "" });
     th.append(("0" + d.getDate()).slice(-2), el("br"), DAY_NAMES[d.getDay()]);
     head.append(th);
@@ -134,7 +154,7 @@ async function request(url, options) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "errore " + res.status);
-  return data.presenze;
+  return data;
 }
 
 async function toggle(button) {
@@ -142,11 +162,11 @@ async function toggle(button) {
   busy = true;
   button.classList.add("attesa");
   try {
-    people = await request("/toggle", {
+    setState(await request("/toggle", {
       method: "POST",
       headers: { "content-type": "application/json; charset=UTF-8" },
       body: JSON.stringify({ value: button.id }),
-    });
+    }));
     showError("");
   } catch (e) {
     showError("Non salvato: " + e.message);
@@ -161,7 +181,7 @@ async function toggle(button) {
 async function refresh() {
   if (busy) return;
   try {
-    people = await request("/aggiorna", { cache: "no-store" });
+    setState(await request("/aggiorna", { cache: "no-store" }));
     showError("");
   } catch (e) {
     showError("Server non raggiungibile: " + e.message);

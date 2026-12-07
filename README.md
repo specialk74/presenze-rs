@@ -7,13 +7,13 @@ oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Pytho
 | Prima (Python) | Adesso |
 |---|---|
 | `app.py` (Flask), servizio `presenza` | `presenza`, stesso servizio, stessa porta (9096), stesso database |
-| `update.py`, da cron `@daily` | `--daily-update`: a mezzanotte fa scorrere i giorni |
+| `update.py`, da cron `@daily` | `--daily-update`: alle 10 del mattino fa scorrere i giorni |
 | `telegram_bot.py --message=1/2/3`, da cron alle 11:00, 17:30, 20:30 | `--telegram`: stessi orari, stessi messaggi |
 
 | Endpoint | |
 |---|---|
-| `GET /presenza` | la pagina: un bottone per persona, giorno e cosa (P pranzo, C cena, D dormire, M macchina, solo per chi ha `patente = 1`); verde sì, rosso no. Oggi il pranzo si chiude alle 12:00, la cena alle 18:30, il dormire alle 21:30. Sopra, il riepilogo (pranzo fino alle 15, cena fino alle 21, poi dormire; la macchina sempre). Si aggiorna da sola ogni minuto |
-| `GET /aggiorna` | `{"presenze": [...]}`: lo stato di tutti |
+| `GET /presenza` | la pagina: un bottone per persona, giorno e cosa (P pranzo, C cena, D dormire, M macchina, solo per chi ha `patente = 1`); verde sì, rosso no. Oggi il pranzo si chiude alle 12:00, la cena alle 18:30, il dormire alle 21:30. Sopra, il riepilogo (pranzo dalle 10 alle 15, cena fino alle 21, poi dormire fino alle 10 del mattino dopo; la macchina sempre). Si aggiorna da sola ogni minuto |
+| `GET /aggiorna` | `{"giorno": "AAAA-MM-GG", "presenze": [...]}`: il giorno in corso (comincia alle 10) e lo stato di tutti |
 | `POST /toggle` | `{"value": "pranzo-3-2"}` → inverte il pranzo fra 3 giorni della persona con id 2; risponde come `/aggiorna` |
 | `POST /update` | `{"data": {"value": "pranzo-3-2"}}`, la richiesta della pagina di `app.py`: stessa cosa, risponde con un redirect a `/presenza` |
 | `GET /version` | versione del programma |
@@ -44,7 +44,7 @@ Log: `RUST_LOG=presenza=debug`; sul Pi `journalctl -u presenza`.
 
 Lo stesso di `app.py`. `pranzo`, `cena`, `dormire`, `macchina` hanno un bit per giorno (bit 0 =
 oggi, bit 6 = fra sei giorni); `pranzoDefault`, `cenaDefault`, `dormireDefault` un bit per
-giorno della settimana (bit 0 = lunedì). Ogni notte i bit scorrono di uno e il giorno nuovo
+giorno della settimana (bit 0 = lunedì). Ogni giorno alle 10 del mattino i bit scorrono di uno e il giorno nuovo
 prende il default del suo giorno della settimana, come in `update.py`.
 
 All'avvio il server aggiunge quello che manca, senza toccare i dati: la colonna `patente`
@@ -55,11 +55,18 @@ scorrimento. Per dare la macchina a qualcuno:
 sqlite3 /home/pi/Presenza/database.db "UPDATE presenza SET patente = 1 WHERE name IN ('Marco', 'Lucia')"
 ```
 
+Il giorno dell'app comincia alle 10 del mattino, non a mezzanotte: fino alle 10 la prima
+colonna ("oggi") è ancora il giorno prima, bloccata, e sopra c'è il riepilogo di chi è
+rimasto a dormire. Il giorno in corso lo decide il server (`giorno` in `/aggiorna`), così
+pagina e scorrimento non vanno mai fuori passo. Per cambiare l'ora: `DAY_STARTS_AT` in
+`src/main.rs`.
+
 Differenze rispetto al Python:
 
-- se il Pi resta spento a mezzanotte, alla riaccensione i giorni scorrono per tutti i giorni
+- i giorni scorrono alle 10 del mattino, non a mezzanotte (vedi sopra);
+- se il Pi resta spento all'ora dello scorrimento, alla riaccensione i giorni scorrono per tutti i giorni
   persi (prima si perdevano);
-- anche `macchina` scorre ogni notte (senza default): `update.py` la lasciava ferma, così una
+- anche `macchina` scorre ogni giorno (senza default): `update.py` la lasciava ferma, così una
   prenotazione della macchina restava sul giorno sbagliato;
 - un id con più di una cifra funziona (`app.py` leggeva solo la prima);
 - il bottone viene controllato dal server (cosa, giorno 0–6, persona esistente);

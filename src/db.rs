@@ -3,7 +3,7 @@
 //! Tabella `presenza`, una riga per persona. `pranzo`, `cena`, `dormire` e `macchina`
 //! hanno un bit per giorno: bit 0 = oggi, bit 6 = fra sei giorni. `pranzoDefault`,
 //! `cenaDefault` e `dormireDefault` hanno un bit per giorno della settimana (bit 0 =
-//! lunedì): ogni notte i bit scorrono di un giorno e quello nuovo (fra sei giorni)
+//! lunedì): ogni giorno, alle 10 del mattino, i bit scorrono di un giorno e quello nuovo (fra sei giorni)
 //! prende il valore di default ([`daily_update`], prima era `update.py` da cron).
 
 use std::path::Path;
@@ -171,7 +171,7 @@ pub fn toggle(conn: &Connection, kind: Kind, day: u32, id: i64) -> rusqlite::Res
 }
 
 /// Fa scorrere i bit fino a `today`, una volta per ogni giorno passato dall'ultima
-/// volta (anche se il Pi è rimasto spento), come faceva `update.py` ogni notte:
+/// volta (anche se il Pi è rimasto spento), come faceva `update.py` (a mezzanotte):
 /// il giorno nuovo (bit 6) prende il default del suo giorno della settimana. Anche
 /// `macchina` scorre, senza default (`update.py` la lasciava ferma, così le
 /// prenotazioni della macchina restavano sul giorno sbagliato).

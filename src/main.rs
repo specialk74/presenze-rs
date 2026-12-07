@@ -2,8 +2,8 @@
 //!
 //! Endpoint:
 //! - `GET  /presenza` → la pagina (tabella dei prossimi sette giorni)
-//! - `GET  /aggiorna` → `{"presenze": [...]}`, lo stato di tutti (la pagina lo richiede
-//!   ogni minuto)
+//! - `GET  /aggiorna` → `{"giorno": "AAAA-MM-GG", "presenze": [...]}`: il giorno in corso
+//!   (vedi [`day_of`]) e lo stato di tutti (la pagina lo richiede ogni minuto)
 //! - `POST /toggle` `{"value": "pranzo-3-2"}` → inverte pranzo, fra 3 giorni, della
 //!   persona con id 2; risponde come `/aggiorna`
 //! - `POST /update` `{"data": {"value": "pranzo-3-2"}}` → come `/toggle`, ma risponde
@@ -12,9 +12,9 @@
 //! - `GET  /` → `/presenza`; `/manifest.webmanifest` e le icone per installarla come app
 //!   sul telefono (Aggiungi a schermata Home)
 //!
-//! In background, ogni [`TICK`]: con `--daily-update` fa scorrere i giorni a
-//! mezzanotte (prima `update.py` da cron), con `--telegram` manda i promemoria
-//! (prima `telegram_bot.py` da cron).
+//! In background, ogni [`TICK`]: con `--daily-update` fa scorrere i giorni alle
+//! [`DAY_STARTS_AT`] (prima `update.py` da cron, a mezzanotte), con `--telegram` manda
+//! i promemoria (prima `telegram_bot.py` da cron).
 
 mod db;
 mod telegram;
@@ -45,7 +45,17 @@ pub const VERSION: &str = match option_env!("PRESENZA_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-/// Ogni quanto si controllano mezzanotte e gli orari dei promemoria.
+/// Ora in cui comincia il giorno nuovo: fino alle 10 del mattino "oggi" è ancora il giorno
+/// prima, così si vede chi è rimasto a dormire (prima i giorni scorrevano a mezzanotte).
+const DAY_STARTS_AT: u32 = 10;
+
+/// Il giorno in corso per PresenzaApp all'ora `now`: quello del calendario dalle
+/// [`DAY_STARTS_AT`] in poi, prima quello precedente.
+fn day_of(now: chrono::NaiveDateTime) -> NaiveDate {
+    (now - chrono::Duration::hours(DAY_STARTS_AT.into())).date()
+}
+
+/// Ogni quanto si controllano l'inizio del giorno e gli orari dei promemoria.
 const TICK: Duration = Duration::from_secs(20);
 /// Un promemoria parte nei primi minuti dopo il suo orario (non se il server parte dopo).
 const REMINDER_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
@@ -59,7 +69,7 @@ struct Args {
     /// Cartella con database.db (e config.ini, last_message.txt per Telegram)
     #[arg(long, default_value = ".")]
     path: PathBuf,
-    /// Ogni notte fa scorrere i giorni e riempie quello nuovo con i default (prima era
+    /// Alle 10 del mattino fa scorrere i giorni e riempie quello nuovo con i default (prima era
     /// update.py da cron: non usarli insieme, i giorni scorrerebbero due volte)
     #[arg(long)]
     daily_update: bool,
@@ -149,7 +159,8 @@ fn no_cache(body: impl IntoResponse) -> Response {
 }
 
 fn state_json(people: &[Person]) -> Value {
-    json!({ "presenze": people })
+    let today = day_of(Local::now().naive_local());
+    json!({ "giorno": today.format("%Y-%m-%d").to_string(), "presenze": people })
 }
 
 async fn page(State(st): State<Arc<AppState>>) -> Result<Response, AppError> {
@@ -253,7 +264,7 @@ fn app(state: Arc<AppState>) -> Router {
 }
 
 // ---------------------------------------------------------------------------
-// In background: mezzanotte e promemoria
+// In background: inizio del giorno e promemoria
 
 struct Background {
     db_path: PathBuf,
@@ -275,7 +286,7 @@ impl Background {
         let now = Local::now().naive_local();
         if self.daily_update {
             let path = self.db_path.clone();
-            let today = now.date();
+            let today = day_of(now);
             match tokio::task::spawn_blocking(move || {
                 db::daily_update(&mut db::open(&path)?, today)
             })
@@ -439,6 +450,17 @@ mod tests {
     }
 
     #[test]
+    fn day_starts_at_ten() {
+        let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert_eq!(day_of(at("2026-12-08 00:05")), d("2026-12-07"));
+        assert_eq!(day_of(at("2026-12-08 09:59")), d("2026-12-07"));
+        assert_eq!(day_of(at("2026-12-08 10:00")), d("2026-12-08"));
+        assert_eq!(day_of(at("2026-12-08 23:59")), d("2026-12-08"));
+        assert_eq!(day_of(at("2027-01-01 03:00")), d("2026-12-31"));
+    }
+
+    #[test]
     fn buttons() {
         assert_eq!(parse_button("pranzo-0-1"), Some((Kind::Pranzo, 0, 1)));
         assert_eq!(parse_button("macchina-6-12"), Some((Kind::Macchina, 6, 12)));
@@ -487,6 +509,12 @@ mod tests {
         assert_eq!(v["presenze"][2]["cena"], 0);
         assert_eq!(v["presenze"][0]["pranzoDefault"], 96);
         assert_eq!(v["presenze"][0]["patente"], true);
+        assert_eq!(
+            v["giorno"],
+            day_of(Local::now().naive_local())
+                .format("%Y-%m-%d")
+                .to_string()
+        );
     }
 
     #[tokio::test]

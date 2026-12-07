@@ -3,7 +3,7 @@
 -- solo quello che manca (src/db.rs, ENSURE_TABLES) e non tocca i dati.
 --
 -- pranzo, cena, dormire, macchina: un bit per giorno, bit 0 = oggi ... bit 6 = fra sei
--- giorni. Ogni notte i bit scorrono di uno (src/db.rs, daily_update).
+-- giorni. Ogni giorno alle 10 del mattino i bit scorrono di uno (src/db.rs, daily_update).
 -- pranzoDefault, cenaDefault, dormireDefault: un bit per giorno della settimana,
 -- bit 0 = lunedì ... bit 6 = domenica; dicono come si riempie il giorno nuovo.
 -- patente: 1 = può usare la macchina (righe "M" nella pagina).
