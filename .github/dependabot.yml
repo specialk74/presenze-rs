@@ -1,0 +1,28 @@
+# Aggiornamenti settimanali delle dipendenze, come pull request: la CI le controlla;
+# unirne una crea una nuova versione, che il Pi installa da solo.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      # minori e patch di tutti i crate in una sola pull request; una maggiore ha la sua
+      dipendenze:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      azioni:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"

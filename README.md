@@ -1,0 +1,150 @@
+# PresenzaApp
+
+Riscrittura in Rust di [presenza](https://github.com/specialk74/presenza) (branch `master`),
+che gira sul Raspberry Pi: chi c'è a pranzo, a cena, a dormire e chi usa la macchina, per
+oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Python:
+
+| Prima (Python) | Adesso |
+|---|---|
+| `app.py` (Flask), servizio `presenza` | `presenza`, stesso servizio, stessa porta (9096), stesso database |
+| `update.py`, da cron `@daily` | `--daily-update`: a mezzanotte fa scorrere i giorni |
+| `telegram_bot.py --message=1/2/3`, da cron alle 11:00, 17:30, 20:30 | `--telegram`: stessi orari, stessi messaggi |
+
+| Endpoint | |
+|---|---|
+| `GET /presenza` | la pagina: un bottone per persona, giorno e cosa (P pranzo, C cena, D dormire, M macchina, solo per chi ha `patente = 1`); verde sì, rosso no. Oggi il pranzo si chiude alle 12:00, la cena alle 18:30, il dormire alle 21:30. Sopra, il riepilogo (pranzo fino alle 15, cena fino alle 21, poi dormire; la macchina sempre). Si aggiorna da sola ogni minuto |
+| `GET /aggiorna` | `{"presenze": [...]}`: lo stato di tutti |
+| `POST /toggle` | `{"value": "pranzo-3-2"}` → inverte il pranzo fra 3 giorni della persona con id 2; risponde come `/aggiorna` |
+| `POST /update` | `{"data": {"value": "pranzo-3-2"}}`, la richiesta della pagina di `app.py`: stessa cosa, risponde con un redirect a `/presenza` |
+| `GET /version` | versione del programma |
+| `GET /` | → `/presenza`; manifest e icone per installarla come app sul telefono |
+
+## Opzioni
+
+```
+presenza [--port 9096] [--path CARTELLA] [--daily-update] [--telegram]
+presenza --path CARTELLA --remind pranzo|cena|dormire   # manda subito il promemoria (se serve) ed esce
+presenza --path CARTELLA --init-db                      # crea database.db da CreateTables.sql (solo se non c'è)
+presenza --version
+```
+
+`--path` è la cartella di `database.db` e, per Telegram, di `config.ini` e `last_message.txt`
+(gli stessi file del Python: sul Pi `/home/pi/Presenza`). `config.ini`:
+
+```ini
+[DEFAULT]
+TELEGRAM_TOKEN = 123456:ABC...
+TELEGRAM_CHAT_ID = -100123456
+HTTP = <link alla pagina, in fondo al promemoria>
+```
+
+Log: `RUST_LOG=presenza=debug`; sul Pi `journalctl -u presenza`.
+
+## Il database
+
+Lo stesso di `app.py`. `pranzo`, `cena`, `dormire`, `macchina` hanno un bit per giorno (bit 0 =
+oggi, bit 6 = fra sei giorni); `pranzoDefault`, `cenaDefault`, `dormireDefault` un bit per
+giorno della settimana (bit 0 = lunedì). Ogni notte i bit scorrono di uno e il giorno nuovo
+prende il default del suo giorno della settimana, come in `update.py`.
+
+All'avvio il server aggiunge quello che manca, senza toccare i dati: la colonna `patente`
+(se non c'era, 0 per tutti) e la tabella `daily_update`, con il giorno dell'ultimo
+scorrimento. Per dare la macchina a qualcuno:
+
+```sh
+sqlite3 /home/pi/Presenza/database.db "UPDATE presenza SET patente = 1 WHERE name IN ('Marco', 'Lucia')"
+```
+
+Differenze rispetto al Python:
+
+- se il Pi resta spento a mezzanotte, alla riaccensione i giorni scorrono per tutti i giorni
+  persi (prima si perdevano);
+- anche `macchina` scorre ogni notte (senza default): `update.py` la lasciava ferma, così una
+  prenotazione della macchina restava sul giorno sbagliato;
+- un id con più di una cifra funziona (`app.py` leggeva solo la prima);
+- il bottone viene controllato dal server (cosa, giorno 0–6, persona esistente);
+- il servizio gira come utente `pi` (prima root) e si riavvia da solo se si ferma;
+- la pagina non scarica jQuery e Bootstrap da internet, ed entra in uno schermo da 360 px.
+
+## Accesso da fuori casa (Tailscale) e app sul telefono
+
+Sul Pi `tailscale serve` pubblica il servizio in HTTPS, solo dentro la rete Tailscale
+(la 443 è dell'app della spesa, la 8443 di cronotermo):
+
+```sh
+sudo tailscale serve --bg --https=10000 http://127.0.0.1:9096   # una volta, resta attivo
+tailscale serve status                                          # per vederlo
+sudo tailscale serve --https=10000 off                          # per toglierlo
+```
+
+Indirizzo: `https://<nome-del-pi>.<tua-rete>.ts.net:10000/presenza` (quello completo lo
+mostra `tailscale serve status` sul Pi), con il certificato di Tailscale. È anche il link
+`HTTP` di `config.ini`, in fondo ai promemoria. Dal telefono, con Tailscale acceso, aprilo
+nel browser e usa "Aggiungi a schermata Home" (Android: menu ⋮ → "Installa app"; iPhone:
+Condividi → "Aggiungi alla schermata Home"): si apre a tutto schermo con la sua icona.
+
+## Sviluppo
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo run -- --path /tmp/presenza --init-db
+cargo run -- --path /tmp/presenza --port 19096      # http://127.0.0.1:19096/presenza
+```
+
+Per provare i promemoria senza mandare messaggi veri: `PRESENZA_TELEGRAM_API=http://127.0.0.1:<porta>`
+(un server finto al posto di `https://api.telegram.org`).
+
+## Pipeline e release
+
+`.github/workflows/ci.yml`, a ogni push: formattazione, clippy, test, build per il Pi
+(`armv7-unknown-linux-musleabihf`, binario statico, con `cargo zigbuild`).
+Ogni push su `main` è una versione (`tools/version.sh`: MAJOR.MINOR da Cargo.toml, PATCH +
+numero di commit) pubblicata come GitHub Release `vX.Y.Z` con
+`presenza-X.Y.Z-armv7-unknown-linux-musleabihf.tar.gz` (binario, unit systemd,
+`install-release.sh`) e il suo `.sha256`. Si tengono le ultime 5 release.
+
+Dependabot apre ogni lunedì le pull request di aggiornamento; minori e patch vengono unite
+da sole se la CI passa, e diventano una release.
+
+## Aggiornamento automatico sul Pi
+
+In `~/presenza-rs` sul Pi:
+
+- `install-release.sh --auto`, da cron ogni 5 minuti, chiede a GitHub l'ultima release. Se è
+  più nuova di quella in funzione (`/version`), la scarica e controlla checksum e versione
+  del binario. Poi salva in `backup/` il binario e l'unit attuali, installa quelli nuovi
+  (`/etc/systemd/system/presenza.service`) e riavvia il servizio. Infine verifica servizio
+  attivo, `/presenza` (con la versione nella barra), `/version` e `/aggiorna`.
+- La prima volta commenta nel crontab le righe di `update.py` e `telegram_bot.py` (con
+  `#presenza-rs# ` davanti; copia del crontab in `backup/`): adesso le fa il programma, e
+  insieme farebbero scorrere i giorni due volte.
+- Se la verifica fallisce rimette il binario e l'unit di prima. Al primo passaggio toglie
+  l'unit nuova, così torna quella di `app.py` in `/lib/systemd/system`, e rimette le righe del
+  crontab. Poi si segna la versione in `.release-fallita` per non ritentarla ogni 5 minuti e
+  avvisa su Telegram.
+- `install-release.sh --release 0.1.3` installa quella versione, anche più vecchia, per tornare
+  indietro a mano.
+- Log: `~/presenza-rs/auto-update.log`.
+
+Installazione (una volta):
+
+```sh
+mkdir -p ~/presenza-rs && cd ~/presenza-rs
+curl -fsSLO https://raw.githubusercontent.com/specialk74/presenze-rs/main/tools/install-release.sh
+chmod +x install-release.sh
+curl -fsSL -o update.env https://raw.githubusercontent.com/specialk74/presenze-rs/main/tools/update.env.example
+./install-release.sh   # la prima a mano, per vedere com'è andata
+( crontab -l; echo '*/5 * * * * $HOME/presenza-rs/install-release.sh --auto >> $HOME/presenza-rs/auto-update.log 2>&1' ) | crontab -
+```
+
+Quando la versione Rust va bene da qualche giorno, la vecchia unit si può togliere, come per
+cronotermo (copia in `backup/`):
+
+```sh
+cp /lib/systemd/system/presenza.service ~/presenza-rs/backup/presenza.service-lib-python-prima-$(date +%Y%m%d-%H%M%S)
+sudo rm /lib/systemd/system/presenza.service && sudo systemctl daemon-reload
+```
+
+Da quel momento un'installazione fallita al primo passaggio non ha più un Python a cui tornare:
+toglierla solo dopo che almeno una release Rust è stata installata e verificata.

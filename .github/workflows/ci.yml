@@ -1,0 +1,214 @@
+# A ogni push: controlli (fmt, clippy, test) e build per il Raspberry Pi.
+# Ogni push su main è anche una versione (tools/version.sh: 0.1.0, 0.1.1, ...),
+# pubblicata come GitHub Release, che il Pi installa da solo
+# (tools/install-release.sh --auto, da cron ogni 5 minuti).
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  # avviata dal job "automerge" qui sotto, dopo aver unito un aggiornamento di Dependabot:
+  # un merge fatto con il token del workflow non avvia da solo una run "push"
+  workflow_dispatch:
+
+# un push più nuovo sullo stesso branch rende inutile la run precedente
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PI_TARGET: armv7-unknown-linux-musleabihf
+
+jobs:
+  build:
+    name: Controlli e build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tools/version.sh conta i commit
+
+      - name: Versione
+        id: version
+        run: |
+          version=$(tools/version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # finisce dentro il binario (option_env! in src/main.rs)
+          echo "PRESENZA_VERSION=$version" >> "$GITHUB_ENV"
+          echo "### Versione $version" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1 # la stessa del Mac, nota per funzionare con cargo-zigbuild
+
+      - name: Strumenti (cargo-zigbuild)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Formattazione
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Script di installazione (bash -n)
+        run: bash -n tools/install-release.sh tools/version.sh
+
+      - name: Server per il Raspberry Pi
+        run: cargo zigbuild --release --target "$PI_TARGET"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server
+          path: target/${{ env.PI_TARGET }}/release/presenza
+          retention-days: 1
+
+  package:
+    name: Pacchetto per il Raspberry Pi
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      PRESENZA_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # note della release
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: server
+          path: server
+
+      - name: Pacchetto
+        run: |
+          pkg="presenza-$PRESENZA_VERSION-$PI_TARGET"
+          mkdir -p "dist/$pkg"
+          install -m 755 server/presenza "dist/$pkg/presenza"
+          cp deploy/presenza.service tools/install-release.sh tools/update.env.example "dist/$pkg/"
+          # la versione deve essere dentro il binario: install-release.sh la controlla
+          grep -aqF "$PRESENZA_VERSION" "dist/$pkg/presenza"
+          tar -C dist -czf "dist/$pkg.tar.gz" "$pkg"
+          (cd dist && sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256")
+
+      - name: Note della release (commit dalla release precedente)
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          {
+            echo "Commit: $GITHUB_SHA"
+            echo
+            git log --no-merges --format='- %s (%h)' -n 50 ${prev:+"$prev..HEAD"}
+          } > dist/notes.md
+          cat dist/notes.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: presenza-rpi
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/notes.md
+          retention-days: 14
+
+  release:
+    name: Release
+    needs: [build, package]
+    # solo main di questo repository, dopo un push o un merge automatico (mai le pull request)
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: presenza-rpi
+          path: dist
+
+      - name: GitHub Release v${{ needs.build.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$VERSION esiste già (pipeline rilanciata): niente da fare"
+            exit 0
+          fi
+          gh release create "v$VERSION" dist/*.tar.gz dist/*.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "PresenzaApp $VERSION" \
+            --notes-file dist/notes.md
+
+      # ogni push crea una release: si tengono solo le ultime (per tornare indietro con
+      # install-release.sh --release); le più vecchie, e i loro tag, vengono cancellate.
+      - name: Tengo solo le ultime 5 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: 5
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts \
+              --json tagName,createdAt --jq "sort_by(.createdAt) | reverse | .[$KEEP:] | .[].tagName" |
+          while read -r tag; do
+            echo "cancello $tag"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
+
+  # Le pull request di Dependabot con aggiornamenti minori o patch vengono unite da sole
+  # quando tutto quello sopra è passato; quelle maggiori aspettano un merge a mano.
+  # Poi la CI gira su main e crea la release, che il Pi installa da solo.
+  automerge:
+    name: Unione automatica (Dependabot, minori e patch)
+    needs: [build, package]
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.repository == 'specialk74/presenze-rs'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # merge
+      pull-requests: write
+      actions: write # avvia la CI su main
+    steps:
+      - name: Tipo di aggiornamento
+        id: meta
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Unione e pipeline su main
+        if: >-
+          steps.meta.outputs.update-type == 'version-update:semver-minor'
+          || steps.meta.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE: ${{ steps.meta.outputs.update-type }}
+        run: |
+          echo "### $UPDATE: unione automatica" >> "$GITHUB_STEP_SUMMARY"
+          # rebase: storia lineare, senza commit di merge; il branch di Dependabot viene cancellato
+          gh pr merge "$PR_URL" --rebase --delete-branch --repo "$GITHUB_REPOSITORY"
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+      - name: Aggiornamento maggiore
+        if: steps.meta.outputs.update-type == 'version-update:semver-major'
+        run: |
+          echo "### Aggiornamento maggiore: da unire a mano" >> "$GITHUB_STEP_SUMMARY"

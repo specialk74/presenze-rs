@@ -1,0 +1,19 @@
+# Installata da tools/install-release.sh in /etc/systemd/system: ha la precedenza su
+# quella del vecchio app.py in /lib/systemd/system, che resta come ripiego (se la
+# versione Rust non funziona, install-release.sh toglie questa e torna al Python).
+[Unit]
+Description=PresenzaApp (Rust) - /home/pi/Presenza
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/presenza-rs
+# --daily-update e --telegram sostituiscono update.py e telegram_bot.py del crontab
+# (install-release.sh commenta quelle righe: insieme farebbero scorrere i giorni due volte)
+ExecStart=/home/pi/presenza-rs/presenza --port 9096 --path /home/pi/Presenza --daily-update --telegram
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

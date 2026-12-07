@@ -1,0 +1,516 @@
+//! PresenzaApp: riscrittura in Rust di `app.py` (Flask), `update.py` e `telegram_bot.py`.
+//!
+//! Endpoint:
+//! - `GET  /presenza` → la pagina (tabella dei prossimi sette giorni)
+//! - `GET  /aggiorna` → `{"presenze": [...]}`, lo stato di tutti (la pagina lo richiede
+//!   ogni minuto)
+//! - `POST /toggle` `{"value": "pranzo-3-2"}` → inverte pranzo, fra 3 giorni, della
+//!   persona con id 2; risponde come `/aggiorna`
+//! - `POST /update` `{"data": {"value": "pranzo-3-2"}}` → come `/toggle`, ma risponde
+//!   con un redirect a `/presenza`, come `app.py` (per le pagine vecchie ancora aperte)
+//! - `GET  /version` → versione del programma (usata da `tools/install-release.sh`)
+//! - `GET  /` → `/presenza`; `/manifest.webmanifest` e le icone per installarla come app
+//!   sul telefono (Aggiungi a schermata Home)
+//!
+//! In background, ogni [`TICK`]: con `--daily-update` fa scorrere i giorni a
+//! mezzanotte (prima `update.py` da cron), con `--telegram` manda i promemoria
+//! (prima `telegram_bot.py` da cron).
+
+mod db;
+mod telegram;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Json, Redirect, Response};
+use axum::routing::{get, post};
+use chrono::{Local, NaiveDate};
+use clap::Parser;
+use serde_json::{Value, json};
+
+use db::{DAYS, Kind, Person};
+use telegram::{Reminder, Telegram};
+
+/// Versione del build: `PRESENZA_VERSION` (messa dalla pipeline con `tools/version.sh`),
+/// altrimenti quella di Cargo.toml.
+pub const VERSION: &str = match option_env!("PRESENZA_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// Ogni quanto si controllano mezzanotte e gli orari dei promemoria.
+const TICK: Duration = Duration::from_secs(20);
+/// Un promemoria parte nei primi minuti dopo il suo orario (non se il server parte dopo).
+const REMINDER_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
+
+#[derive(Parser, Debug)]
+#[command(name = "presenza", version = VERSION, about = "PresenzaApp: chi c'è a pranzo, a cena, a dormire")]
+struct Args {
+    /// Porta TCP, su tutte le interfacce
+    #[arg(long, default_value_t = 9096)]
+    port: u16,
+    /// Cartella con database.db (e config.ini, last_message.txt per Telegram)
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    /// Ogni notte fa scorrere i giorni e riempie quello nuovo con i default (prima era
+    /// update.py da cron: non usarli insieme, i giorni scorrerebbero due volte)
+    #[arg(long)]
+    daily_update: bool,
+    /// Promemoria su Telegram alle 11:00, 17:30 e 20:30 se qualcuno non c'è (prima era
+    /// telegram_bot.py da cron). Legge TELEGRAM_TOKEN, TELEGRAM_CHAT_ID e HTTP da
+    /// <path>/config.ini
+    #[arg(long)]
+    telegram: bool,
+    /// Manda subito il promemoria (pranzo, cena, dormire o 1, 2, 3), se serve, ed esce
+    #[arg(long, value_name = "QUALE")]
+    remind: Option<String>,
+    /// Crea <path>/database.db con CreateTables.sql (solo se non esiste) ed esce
+    #[arg(long)]
+    init_db: bool,
+}
+
+struct AppState {
+    db_path: PathBuf,
+}
+
+impl AppState {
+    /// Esegue `f` sul database, fuori dal runtime async (SQLite blocca).
+    async fn with_db<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, AppError> {
+        let path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || f(&mut db::open(&path)?))
+            .await
+            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("database: {e}")))
+    }
+}
+
+struct AppError(StatusCode, String);
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        tracing::warn!("{}: {}", self.0, self.1);
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+fn bad(msg: impl Into<String>) -> AppError {
+    AppError(StatusCode::BAD_REQUEST, msg.into())
+}
+
+/// `pranzo-3-2` → (pranzo, fra 3 giorni, id 2). Nel Python l'id doveva avere una cifra sola.
+fn parse_button(value: &str) -> Option<(Kind, u32, i64)> {
+    let mut parts = value.splitn(3, '-');
+    let kind = Kind::parse(parts.next()?)?;
+    let day: u32 = parts.next()?.parse().ok().filter(|d| *d < DAYS)?;
+    let id: i64 = parts.next()?.parse().ok()?;
+    Some((kind, day, id))
+}
+
+/// Inverte il bottone `value` e restituisce lo stato aggiornato.
+async fn toggle_button(st: &AppState, value: Option<&str>) -> Result<Vec<Person>, AppError> {
+    let value = value.ok_or_else(|| bad("manca 'value'"))?;
+    let (kind, day, id) =
+        parse_button(value).ok_or_else(|| bad(format!("bottone '{value}' non valido")))?;
+    let (found, people) = st
+        .with_db(move |c| {
+            let found = db::toggle(c, kind, day, id)?;
+            Ok((found, db::load(c)?))
+        })
+        .await?;
+    if !found {
+        return Err(AppError(
+            StatusCode::NOT_FOUND,
+            format!("nessuna persona con id {id}"),
+        ));
+    }
+    if let Some(p) = people.iter().find(|p| p.id == id) {
+        let now = if p.bits(kind) & (1 << day) != 0 {
+            "sì"
+        } else {
+            "no"
+        };
+        tracing::info!("{}: {} fra {day} giorni → {now}", p.name, kind.column());
+    }
+    Ok(people)
+}
+
+fn no_cache(body: impl IntoResponse) -> Response {
+    ([(header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+fn state_json(people: &[Person]) -> Value {
+    json!({ "presenze": people })
+}
+
+async fn page(State(st): State<Arc<AppState>>) -> Result<Response, AppError> {
+    let people = st.with_db(|c| db::load(c)).await?;
+    // dentro <script>: niente "</" che chiuda il tag
+    let data = state_json(&people).to_string().replace('<', "\\u003c");
+    let html = include_str!("../assets/presenza.html")
+        .replace("{{VERSION}}", VERSION)
+        .replace("{{DATA}}", &data);
+    Ok(no_cache(Html(html)))
+}
+
+async fn aggiorna(State(st): State<Arc<AppState>>) -> Result<Response, AppError> {
+    let people = st.with_db(|c| db::load(c)).await?;
+    Ok(no_cache(Json(state_json(&people))))
+}
+
+fn parse_json(body: &Bytes) -> Result<Value, AppError> {
+    serde_json::from_slice(body).map_err(|e| bad(format!("JSON non valido: {e}")))
+}
+
+async fn toggle(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
+    let req = parse_json(&body)?;
+    let people = toggle_button(&st, req["value"].as_str()).await?;
+    Ok(no_cache(Json(state_json(&people))))
+}
+
+/// L'endpoint di `app.py`: stesso corpo e stesso redirect.
+async fn update(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
+    let req = parse_json(&body)?;
+    toggle_button(&st, req["data"]["value"].as_str()).await?;
+    Ok(Redirect::to("/presenza").into_response())
+}
+
+/// Manifest per installare la pagina come app sul telefono.
+const MANIFEST: &str = r##"{
+  "name": "PresenzaApp",
+  "short_name": "Presenza",
+  "description": "Chi c'è a pranzo, a cena, a dormire e chi usa la macchina",
+  "lang": "it",
+  "start_url": "/presenza",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#212529",
+  "icons": [
+    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}
+  ]
+}
+"##;
+
+/// File statici dentro il binario: (tipo, contenuto).
+fn asset(kind: &'static str, body: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(|| async { Redirect::temporary("/presenza") }))
+        .route("/presenza", get(page))
+        .route("/aggiorna", get(aggiorna))
+        .route("/toggle", post(toggle))
+        .route("/update", post(update))
+        .route("/version", get(|| async { VERSION }))
+        .route(
+            "/manifest.webmanifest",
+            get(|| async { asset("application/manifest+json", MANIFEST.as_bytes()) }),
+        )
+        .route(
+            "/icon.svg",
+            get(|| async { asset("image/svg+xml", include_bytes!("../assets/icon.svg")) }),
+        )
+        .route(
+            "/icon-192.png",
+            get(|| async { asset("image/png", include_bytes!("../assets/icon-192.png")) }),
+        )
+        .route(
+            "/icon-512.png",
+            get(|| async { asset("image/png", include_bytes!("../assets/icon-512.png")) }),
+        )
+        .route(
+            "/apple-touch-icon.png",
+            get(|| async {
+                asset(
+                    "image/png",
+                    include_bytes!("../assets/apple-touch-icon.png"),
+                )
+            }),
+        )
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// In background: mezzanotte e promemoria
+
+struct Background {
+    db_path: PathBuf,
+    daily_update: bool,
+    telegram: Option<Telegram>,
+    /// Il giorno in cui ogni promemoria è già partito.
+    sent: [Option<NaiveDate>; 3],
+}
+
+impl Background {
+    async fn run(mut self) {
+        loop {
+            self.tick().await;
+            tokio::time::sleep(TICK).await;
+        }
+    }
+
+    async fn tick(&mut self) {
+        let now = Local::now().naive_local();
+        if self.daily_update {
+            let path = self.db_path.clone();
+            let today = now.date();
+            match tokio::task::spawn_blocking(move || {
+                db::daily_update(&mut db::open(&path)?, today)
+            })
+            .await
+            {
+                Ok(Ok(0)) => {}
+                Ok(Ok(n)) => tracing::info!("giorni fatti scorrere: {n} (oggi è {today})"),
+                Ok(Err(e)) => tracing::error!("aggiornamento giornaliero: {e}"),
+                Err(e) => tracing::error!("aggiornamento giornaliero: {e}"),
+            }
+        }
+        let Some(tg) = &self.telegram else { return };
+        for (i, r) in telegram::reminders().into_iter().enumerate() {
+            let at = now.date().and_time(r.at);
+            if now < at || now >= at + REMINDER_WINDOW || self.sent[i] == Some(now.date()) {
+                continue;
+            }
+            self.sent[i] = Some(now.date());
+            if let Err(e) = remind(&self.db_path, tg, r).await {
+                tracing::error!("promemoria {}: {e:#}", r.kind.column());
+            }
+        }
+    }
+}
+
+/// Manda il promemoria `r`, se oggi manca qualcuno.
+async fn remind(db_path: &Path, tg: &Telegram, r: Reminder) -> anyhow::Result<()> {
+    let path = db_path.to_path_buf();
+    let people = tokio::task::spawn_blocking(move || db::load(&db::open(&path)?)).await??;
+    if !r.needed(&people) {
+        tracing::info!("promemoria {}: ci sono tutti, non serve", r.kind.column());
+        return Ok(());
+    }
+    tg.replace_last(&r.text(&tg.link)).await?;
+    tracing::info!("promemoria {} mandato", r.kind.column());
+    Ok(())
+}
+
+async fn shutdown() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "presenza=info".into()),
+        )
+        .init();
+
+    let db_path = args.path.join("database.db");
+    if args.init_db {
+        anyhow::ensure!(
+            !db_path.exists(),
+            "{} esiste già: non lo cancello",
+            db_path.display()
+        );
+        db::open(&db_path)?.execute_batch(db::CREATE_TABLES)?;
+        println!("creato {}", db_path.display());
+        return Ok(());
+    }
+    anyhow::ensure!(
+        db_path.is_file(),
+        "manca {} (per crearne uno nuovo: --init-db)",
+        db_path.display()
+    );
+    db::ensure_schema(&db::open(&db_path)?)
+        .with_context(|| format!("database {}", db_path.display()))?;
+
+    let telegram = if args.telegram || args.remind.is_some() {
+        Some(Telegram::load(&args.path)?)
+    } else {
+        None
+    };
+
+    if let Some(which) = &args.remind {
+        let r =
+            Reminder::parse(which).with_context(|| format!("promemoria '{which}' sconosciuto"))?;
+        return remind(&db_path, telegram.as_ref().expect("caricato sopra"), r).await;
+    }
+
+    tracing::info!(
+        "PresenzaApp {VERSION}: database {}, aggiornamento giornaliero {}, Telegram {}",
+        db_path.display(),
+        if args.daily_update { "sì" } else { "no" },
+        if telegram.is_some() { "sì" } else { "no" }
+    );
+    if args.daily_update || telegram.is_some() {
+        let bg = Background {
+            db_path: db_path.clone(),
+            daily_update: args.daily_update,
+            telegram,
+            sent: [None; 3],
+        };
+        tokio::spawn(bg.run());
+    }
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("porta {}", args.port))?;
+    tracing::info!("in ascolto su http://{addr}/presenza");
+    axum::serve(listener, app(Arc::new(AppState { db_path })))
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn setup() -> (tempfile::TempDir, Router) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database.db");
+        db::open(&path)
+            .unwrap()
+            .execute_batch(db::CREATE_TABLES)
+            .unwrap();
+        (dir, app(Arc::new(AppState { db_path: path })))
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, Option<String>, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let location = res
+            .headers()
+            .get(header::LOCATION)
+            .map(|v| v.to_str().unwrap().to_string());
+        let body = String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+        (status, location, body)
+    }
+
+    #[test]
+    fn buttons() {
+        assert_eq!(parse_button("pranzo-0-1"), Some((Kind::Pranzo, 0, 1)));
+        assert_eq!(parse_button("macchina-6-12"), Some((Kind::Macchina, 6, 12)));
+        assert_eq!(parse_button("cena-7-1"), None);
+        assert_eq!(parse_button("colazione-1-1"), None);
+        assert_eq!(parse_button("dormire-1"), None);
+        assert_eq!(parse_button("dormire-1-x"), None);
+    }
+
+    #[tokio::test]
+    async fn page_has_version_and_data() {
+        let (_dir, app) = setup();
+        let (status, _, html) = call(&app, "GET", "/presenza", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!("PresenzaApp - v {VERSION}")));
+        assert!(html.contains(r#""name":"Gabriele""#));
+        assert!(!html.contains("{{"));
+        let (_, location, _) = call(&app, "GET", "/", "").await;
+        assert_eq!(location.as_deref(), Some("/presenza"));
+        assert_eq!(call(&app, "GET", "/version", "").await.2, VERSION);
+        assert_eq!(
+            call(&app, "GET", "/manifest.webmanifest", "").await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "GET", "/icon-192.png", "").await.0,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn toggle_and_python_update() {
+        let (_dir, app) = setup();
+        let (status, _, body) = call(&app, "POST", "/toggle", r#"{"value":"cena-2-3"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["presenze"][2]["name"], "Lucia");
+        assert_eq!(v["presenze"][2]["cena"], 4);
+
+        // la richiesta della pagina di app.py
+        let (status, location, _) =
+            call(&app, "POST", "/update", r#"{"data":{"value":"cena-2-3"}}"#).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location.as_deref(), Some("/presenza"));
+        let v: Value = serde_json::from_str(&call(&app, "GET", "/aggiorna", "").await.2).unwrap();
+        assert_eq!(v["presenze"][2]["cena"], 0);
+        assert_eq!(v["presenze"][0]["pranzoDefault"], 96);
+        assert_eq!(v["presenze"][0]["patente"], true);
+    }
+
+    #[tokio::test]
+    async fn bad_requests() {
+        let (_dir, app) = setup();
+        assert_eq!(
+            call(&app, "POST", "/toggle", "non json").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "POST", "/toggle", r#"{"value":"cena-9-1"}"#)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "POST", "/toggle", r#"{}"#).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "POST", "/toggle", r#"{"value":"cena-1-99"}"#)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+}

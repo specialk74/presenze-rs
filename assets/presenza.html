@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PresenzaApp</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#212529">
+<meta name="color-scheme" content="light">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Presenza">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #212529; background: #fff; }
+  nav { background: #212529; color: #fff; padding: .6rem 1rem; font-size: 1.25rem; }
+  #riepilogo { padding: .4rem .6rem; line-height: 1.5; }
+  #riepilogo div:empty { display: none; }
+  #errore { display: none; margin: .4rem .6rem; padding: .4rem .6rem; border-radius: 6px; background: #f8d7da; color: #842029; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  col.nome { width: 22%; }
+  th { font-weight: 600; text-align: center; padding: .3rem 0; line-height: 1.2; }
+  th.oggi { text-decoration: underline; }
+  td { text-align: center; padding: 2px 0; }
+  td.nome { padding: 0 .2rem; font-weight: 500; overflow-wrap: anywhere; }
+  tbody.persona:nth-of-type(odd) { background: #D6EEEE; }
+  tbody.persona tr:first-child td { padding-top: 6px; }
+  tbody.persona tr:last-child td { padding-bottom: 6px; }
+  tbody.persona + tbody.persona tr:first-child td { border-top: 3px solid #000; }
+  button { font: inherit; font-size: .8em; width: min(2.4em, 92%); min-height: 1.9em; padding: 0; border: 0; border-radius: 8px; color: #fff; cursor: pointer; }
+  button.si { background: green; }
+  button.no { background: red; }
+  button:disabled { opacity: .35; cursor: default; }
+  button.attesa { opacity: .6; }
+</style>
+</head>
+<body>
+<nav>PresenzaApp - v {{VERSION}}</nav>
+<div id="errore"></div>
+<div id="riepilogo">
+  <div id="pranzoAll"></div>
+  <div id="cenaAll"></div>
+  <div id="dormireAll"></div>
+  <div id="macchinaAll"></div>
+</div>
+<table id="tabella"></table>
+<script id="data" type="application/json">{{DATA}}</script>
+<script>
+"use strict";
+// Le persone: pranzo, cena, dormire, macchina hanno un bit per giorno (bit 0 = oggi).
+let people = JSON.parse(document.getElementById("data").textContent).presenze;
+const KINDS = [["pranzo", "P"], ["cena", "C"], ["dormire", "D"], ["macchina", "M"]];
+const DAY_NAMES = ["Dom", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab"];
+let busy = false;
+
+// Oggi, dopo queste ore non si prenota più (come la pagina di app.py).
+function closedToday(kind, now) {
+  const min = now.getHours() * 60 + now.getMinutes();
+  if (kind === "pranzo") return min >= 12 * 60;
+  if (kind === "cena") return min >= 18 * 60 + 30;
+  if (kind === "dormire") return min >= 21 * 60 + 30;
+  return false;
+}
+
+function el(tag, props, children) {
+  const e = document.createElement(tag);
+  Object.assign(e, props || {});
+  for (const c of children || []) e.append(c);
+  return e;
+}
+
+function summary(now) {
+  const line = (kind, label, all) => {
+    const here = people.filter(p => p[kind] & 1).map(p => p.name);
+    const names = all && here.length === people.length ? "Tutti" : here.join("  ");
+    return label + " (" + here.length + "): " + names;
+  };
+  const h = now.getHours();
+  document.getElementById("pranzoAll").textContent = h < 15 ? line("pranzo", "Pranzo", true) : "";
+  document.getElementById("cenaAll").textContent = h >= 15 && h < 21 ? line("cena", "Cena", true) : "";
+  document.getElementById("dormireAll").textContent = h >= 21 ? line("dormire", "Dormire", true) : "";
+  document.getElementById("macchinaAll").textContent = line("macchina", "Macchina", false);
+}
+
+function render() {
+  const now = new Date();
+  summary(now);
+  const table = document.getElementById("tabella");
+  table.replaceChildren();
+  const head = el("tr", {}, [el("th")]);
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(now);
+    d.setDate(d.getDate() + i);
+    const th = el("th", { className: i === 0 ? "oggi" : "" });
+    th.append(("0" + d.getDate()).slice(-2), el("br"), DAY_NAMES[d.getDay()]);
+    head.append(th);
+  }
+  const cols = el("colgroup", {}, [el("col", { className: "nome" })]);
+  for (let i = 0; i < 7; i++) cols.append(el("col"));
+  table.append(cols, el("thead", {}, [head]));
+  for (const p of people) {
+    const kinds = KINDS.filter(([kind]) => kind !== "macchina" || p.patente);
+    const body = el("tbody", { className: "persona" });
+    kinds.forEach(([kind, letter], row) => {
+      const tr = el("tr");
+      if (row === 0) tr.append(el("td", { className: "nome", rowSpan: kinds.length, textContent: p.name }));
+      for (let i = 0; i < 7; i++) {
+        const on = (p[kind] & (1 << i)) !== 0;
+        const b = el("button", {
+          id: kind + "-" + i + "-" + p.id,
+          className: on ? "si" : "no",
+          textContent: letter,
+          disabled: i === 0 && closedToday(kind, now),
+          title: p.name + ": " + kind + (on ? " sì" : " no"),
+        });
+        b.addEventListener("click", () => toggle(b));
+        tr.append(el("td", {}, [b]));
+      }
+      body.append(tr);
+    });
+    table.append(body);
+  }
+}
+
+function showError(text) {
+  const e = document.getElementById("errore");
+  e.textContent = text;
+  e.style.display = text ? "block" : "none";
+}
+
+async function request(url, options) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "errore " + res.status);
+  return data.presenze;
+}
+
+async function toggle(button) {
+  if (busy) return;
+  busy = true;
+  button.classList.add("attesa");
+  try {
+    people = await request("/toggle", {
+      method: "POST",
+      headers: { "content-type": "application/json; charset=UTF-8" },
+      body: JSON.stringify({ value: button.id }),
+    });
+    showError("");
+  } catch (e) {
+    showError("Non salvato: " + e.message);
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
+// Lo stato degli altri e gli orari di chiusura cambiano: ogni minuto, e quando la
+// pagina torna in primo piano, si rilegge tutto.
+async function refresh() {
+  if (busy) return;
+  try {
+    people = await request("/aggiorna", { cache: "no-store" });
+    showError("");
+  } catch (e) {
+    showError("Server non raggiungibile: " + e.message);
+  }
+  render();
+}
+
+render();
+setInterval(refresh, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+</script>
+</body>
+</html>

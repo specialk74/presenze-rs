@@ -1,0 +1,27 @@
+[package]
+name = "presenza"
+version = "0.1.0"
+edition = "2024"
+description = "PresenzaApp - chi c'è a pranzo, a cena, a dormire e chi usa la macchina (riscrittura in Rust di app.py)"
+
+[[bin]]
+name = "presenza"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+chrono = "0.4.45"
+clap = { version = "4.6.10", features = ["derive"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }
