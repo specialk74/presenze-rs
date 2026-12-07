@@ -39,3 +39,5 @@ INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault)
 INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Gabriele', 1, 0, 0, 0);
 INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Paolo',    1, 0, 0, 0);
 INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Michele',  1, 96, 127, 127);
+INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Maria',    1, 0, 0, 0);
+INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Sofia',    1, 0, 0, 0);

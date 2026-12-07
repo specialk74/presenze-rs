@@ -312,7 +312,9 @@ mod tests {
         let names: Vec<_> = people.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
-            ["Marco", "Simona", "Lucia", "Gabriele", "Paolo", "Michele"]
+            [
+                "Marco", "Simona", "Lucia", "Gabriele", "Paolo", "Michele", "Maria", "Sofia"
+            ]
         );
         assert!(people.iter().all(|p| p.patente));
         assert_eq!(people[0].pranzo_default, 96);
