@@ -72,13 +72,15 @@ function night(now) {
   return isoDate(now) !== day;
 }
 
-// Oggi, dopo queste ore non si prenota più (come la pagina di app.py).
+// Oggi, dopo queste ore non si prenota più pranzo e cena (come la pagina di app.py).
+// Il dormire invece si cambia sempre, anche di notte (prima delle 10, quando la prima
+// colonna è ancora ieri): chi rientra tardi lo può segnare.
 function closedToday(kind, now) {
+  if (kind === "dormire") return false;
   if (night(now)) return true;
   const min = now.getHours() * 60 + now.getMinutes();
   if (kind === "pranzo") return min >= 12 * 60;
   if (kind === "cena") return min >= 18 * 60 + 30;
-  if (kind === "dormire") return min >= 21 * 60 + 30;
   return false;
 }
 

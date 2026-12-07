@@ -12,7 +12,7 @@ oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Pytho
 
 | Endpoint | |
 |---|---|
-| `GET /presenza` | la pagina: un bottone per persona, giorno e cosa (P pranzo, C cena, D dormire, M macchina, solo per chi ha `patente = 1`); verde sì, rosso no. Oggi il pranzo si chiude alle 12:00, la cena alle 18:30, il dormire alle 21:30. Sopra, il riepilogo (pranzo dalle 10 alle 15, cena fino alle 21, poi dormire fino alle 10 del mattino dopo; la macchina sempre). Si aggiorna da sola ogni minuto |
+| `GET /presenza` | la pagina: un bottone per persona, giorno e cosa (P pranzo, C cena, D dormire, M macchina, solo per chi ha `patente = 1`); verde sì, rosso no. Oggi il pranzo si chiude alle 12:00 e la cena alle 18:30; il dormire si cambia sempre, anche di notte. Sopra, il riepilogo (pranzo dalle 10 alle 15, cena fino alle 21, poi dormire fino alle 10 del mattino dopo; la macchina sempre). Si aggiorna da sola ogni minuto |
 | `GET /aggiorna` | `{"giorno": "AAAA-MM-GG", "presenze": [...]}`: il giorno in corso (comincia alle 10) e lo stato di tutti |
 | `POST /toggle` | `{"value": "pranzo-3-2"}` → inverte il pranzo fra 3 giorni della persona con id 2; risponde come `/aggiorna` |
 | `POST /update` | `{"data": {"value": "pranzo-3-2"}}`, la richiesta della pagina di `app.py`: stessa cosa, risponde con un redirect a `/presenza` |
@@ -56,8 +56,8 @@ sqlite3 /home/pi/Presenza/database.db "UPDATE presenza SET patente = 1 WHERE nam
 ```
 
 Il giorno dell'app comincia alle 10 del mattino, non a mezzanotte: fino alle 10 la prima
-colonna ("oggi") è ancora il giorno prima, bloccata, e sopra c'è il riepilogo di chi è
-rimasto a dormire. Il giorno in corso lo decide il server (`giorno` in `/aggiorna`), così
+colonna ("oggi") è ancora il giorno prima, bloccata tranne il dormire, e sopra c'è il
+riepilogo di chi è rimasto a dormire. Il giorno in corso lo decide il server (`giorno` in `/aggiorna`), così
 pagina e scorrimento non vanno mai fuori passo. Per cambiare l'ora: `DAY_STARTS_AT` in
 `src/main.rs`.
 
