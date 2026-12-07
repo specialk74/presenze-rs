@@ -66,6 +66,29 @@ Differenze rispetto al Python:
 - il servizio gira come utente `pi` (prima root) e si riavvia da solo se si ferma;
 - la pagina non scarica jQuery e Bootstrap da internet, ed entra in uno schermo da 360 px.
 
+## Backup del database
+
+Indipendente da quello di SpesaApp: script propri, cartella propria su Google Drive. Usa
+solo lo stesso rclone (`~/spesa-rs/bin/rclone`, con la sua configurazione).
+
+- `backup-db.sh`, da cron ogni notte: copia coerente del database (`sqlite3 .backup`),
+  controllo, compressione in `~/presenza-rs/db-backup/Presenza-AAAAMMGG-HHMM.db.gz` (14 giorni)
+  e copia su `gdrive:PresenzaApp-backup` (90 giorni).
+- `restore-db.sh --test`, da cron ogni domenica: scarica l'ultimo backup da Drive, lo
+  controlla e lo confronta con il database in uso; un backup più vecchio di 48 ore è un
+  errore (i nuovi non arrivano).
+- `restore-db.sh --list` elenca i backup; `restore-db.sh [AAAAMMGG-HHMM]` ripristina (chiede
+  conferma, salva prima il database attuale in `backup/`, torna indietro se il servizio non
+  risponde). Al riavvio il programma fa scorrere i giorni passati dal backup.
+
+Se qualcosa va storto avvisano su Telegram (`config.ini` accanto al database). Arrivano con
+la release, come `install-release.sh`. Nel crontab:
+
+```sh
+40 3 * * * REMOTE=gdrive:PresenzaApp-backup RCLONE=$HOME/spesa-rs/bin/rclone $HOME/presenza-rs/backup-db.sh >> $HOME/presenza-rs/db-backup.log 2>&1
+25 4 * * 0 $HOME/presenza-rs/restore-db.sh --test >> $HOME/presenza-rs/db-restore-test.log 2>&1
+```
+
 ## Accesso da fuori casa (Tailscale) e app sul telefono
 
 Sul Pi `tailscale serve` pubblica il servizio in HTTPS, solo dentro la rete Tailscale
@@ -102,7 +125,7 @@ Per provare i promemoria senza mandare messaggi veri: `PRESENZA_TELEGRAM_API=htt
 Ogni push su `main` è una versione (`tools/version.sh`: MAJOR.MINOR da Cargo.toml, PATCH +
 numero di commit) pubblicata come GitHub Release `vX.Y.Z` con
 `presenza-X.Y.Z-armv7-unknown-linux-musleabihf.tar.gz` (binario, unit systemd,
-`install-release.sh`) e il suo `.sha256`. Si tengono le ultime 5 release.
+`install-release.sh`, `backup-db.sh`, `restore-db.sh`) e il suo `.sha256`. Si tengono le ultime 5 release.
 
 Dependabot apre ogni lunedì le pull request di aggiornamento; minori e patch vengono unite
 da sole se la CI passa, e diventano una release.

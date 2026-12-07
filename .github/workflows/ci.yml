@@ -70,7 +70,7 @@ jobs:
         run: cargo test
 
       - name: Script di installazione (bash -n)
-        run: bash -n tools/install-release.sh tools/version.sh
+        run: bash -n tools/*.sh
 
       - name: Server per il Raspberry Pi
         run: cargo zigbuild --release --target "$PI_TARGET"
@@ -102,7 +102,7 @@ jobs:
           pkg="presenza-$PRESENZA_VERSION-$PI_TARGET"
           mkdir -p "dist/$pkg"
           install -m 755 server/presenza "dist/$pkg/presenza"
-          cp deploy/presenza.service tools/install-release.sh tools/update.env.example "dist/$pkg/"
+          cp deploy/presenza.service tools/install-release.sh tools/backup-db.sh tools/restore-db.sh tools/update.env.example "dist/$pkg/"
           # la versione deve essere dentro il binario: install-release.sh la controlla
           grep -aqF "$PRESENZA_VERSION" "dist/$pkg/presenza"
           tar -C dist -czf "dist/$pkg.tar.gz" "$pkg"

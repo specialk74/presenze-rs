@@ -10,8 +10,9 @@
 #   (nessuna)        l'ultima release, anche se è già installata
 #
 # Configurazione: update.env accanto a questo script (vedi tools/update.env.example).
-# Il pacchetto della release porta anche la versione nuova di questo script e
-# dell'unit systemd: dopo un'installazione riuscita sostituiscono quelli attuali.
+# Il pacchetto della release porta anche la versione nuova di questo script,
+# dell'unit systemd e degli script del backup (backup-db.sh, restore-db.sh): dopo
+# un'installazione riuscita sostituiscono quelli attuali.
 #
 # Il programma Rust fa anche il lavoro di update.py e telegram_bot.py (--daily-update,
 # --telegram): le loro righe nel crontab vengono commentate (copia del crontab in
@@ -203,6 +204,12 @@ rm -f "$FAILED_FILE"
 for kind in presenza-prima unit-prima crontab-prima; do
     # i nomi finiscono con la data (AAAAMMGG-HHMMSS): ordine per nome = ordine nel tempo
     { ls -1d "$DIR/backup/$kind"-[0-9]* 2>/dev/null || true; } | sort | head -n "-$KEEP_BACKUPS" | xargs -r rm -f
+done
+# script del backup (li usa cron)
+for f in backup-db.sh restore-db.sh; do
+    if [[ -f $new/$f ]]; then
+        cp "$new/$f" "$DIR/$f.new" && chmod 755 "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"
+    fi
 done
 log "v$VERSION installata e verificata"
 [[ $NOTIFY_SUCCESS == 1 ]] && telegram "✅ PresenzaApp aggiornata alla versione $VERSION"
