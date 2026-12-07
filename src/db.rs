@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS presenza (
 	pranzoDefault INTEGER NOT NULL DEFAULT 0,
 	cenaDefault INTEGER NOT NULL DEFAULT 0,
 	dormireDefault INTEGER NOT NULL DEFAULT 0,
+	macchinaDefault INTEGER NOT NULL DEFAULT 0,
 	lastupdate DATE NOT NULL DEFAULT (datetime())
 );
 CREATE TABLE IF NOT EXISTS daily_update (
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS daily_update (
 const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("macchina", "INTEGER NOT NULL DEFAULT 0"),
     ("patente", "INTEGER NOT NULL DEFAULT 0"),
+    ("macchinaDefault", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// I giorni visibili nella pagina: oggi e i sei successivi.
@@ -70,6 +72,16 @@ impl Kind {
         }
     }
 
+    /// Colonna dei giorni della settimana in cui è sì da solo (bit 0 = lunedì).
+    pub fn default_column(self) -> &'static str {
+        match self {
+            Kind::Pranzo => "pranzoDefault",
+            Kind::Cena => "cenaDefault",
+            Kind::Dormire => "dormireDefault",
+            Kind::Macchina => "macchinaDefault",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Kind> {
         Kind::ALL.into_iter().find(|k| k.column() == s)
     }
@@ -91,6 +103,8 @@ pub struct Person {
     pub cena_default: i64,
     #[serde(rename = "dormireDefault")]
     pub dormire_default: i64,
+    #[serde(rename = "macchinaDefault")]
+    pub macchina_default: i64,
 }
 
 impl Person {
@@ -138,7 +152,7 @@ pub fn load(conn: &Connection) -> rusqlite::Result<Vec<Person>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, COALESCE(pranzo, 0), COALESCE(cena, 0), COALESCE(dormire, 0),
                 COALESCE(macchina, 0), COALESCE(patente, 0), COALESCE(pranzoDefault, 0),
-                COALESCE(cenaDefault, 0), COALESCE(dormireDefault, 0)
+                COALESCE(cenaDefault, 0), COALESCE(dormireDefault, 0), COALESCE(macchinaDefault, 0)
          FROM presenza ORDER BY id",
     )?;
     stmt.query_map([], |r| {
@@ -153,6 +167,7 @@ pub fn load(conn: &Connection) -> rusqlite::Result<Vec<Person>> {
             pranzo_default: r.get(7)?,
             cena_default: r.get(8)?,
             dormire_default: r.get(9)?,
+            macchina_default: r.get(10)?,
         })
     })?
     .collect()
@@ -170,10 +185,45 @@ pub fn toggle(conn: &Connection, kind: Kind, day: u32, id: i64) -> rusqlite::Res
     Ok(n == 1)
 }
 
+/// Inverte il default di `kind` per il giorno della settimana `weekday` (0 = lunedì) della
+/// persona `id`. Vale solo per i giorni nuovi, quelli che entrano in tabella ogni mattina
+/// ([`daily_update`]): i giorni già in tabella restano come sono. `None` se la persona non
+/// esiste, altrimenti il nuovo valore.
+pub fn toggle_default(
+    conn: &Connection,
+    kind: Kind,
+    weekday: u32,
+    id: i64,
+) -> rusqlite::Result<Option<bool>> {
+    debug_assert!(weekday < DAYS);
+    let col = kind.default_column();
+    let bit = 1i64 << weekday;
+    conn.query_row(
+        &format!(
+            "UPDATE presenza SET {col} = (COALESCE({col}, 0) | ?1) - (COALESCE({col}, 0) & ?1)
+             WHERE id = ?2 RETURNING {col}"
+        ),
+        params![bit, id],
+        |r| Ok(r.get::<_, i64>(0)? & bit != 0),
+    )
+    .optional()
+}
+
+/// Inverte la patente (righe della macchina) della persona `id`. `None` se non esiste.
+pub fn toggle_patente(conn: &Connection, id: i64) -> rusqlite::Result<Option<bool>> {
+    conn.query_row(
+        "UPDATE presenza SET patente = CASE WHEN COALESCE(patente, 0) = 1 THEN 0 ELSE 1 END
+         WHERE id = ? RETURNING patente",
+        [id],
+        |r| Ok(r.get::<_, i64>(0)? == 1),
+    )
+    .optional()
+}
+
 /// Fa scorrere i bit fino a `today`, una volta per ogni giorno passato dall'ultima
 /// volta (anche se il Pi è rimasto spento), come faceva `update.py` (a mezzanotte):
 /// il giorno nuovo (bit 6) prende il default del suo giorno della settimana. Anche
-/// `macchina` scorre, senza default (`update.py` la lasciava ferma, così le
+/// `macchina` scorre, con `macchinaDefault` (`update.py` la lasciava ferma, così le
 /// prenotazioni della macchina restavano sul giorno sbagliato).
 ///
 /// La prima volta (tabella `daily_update` vuota) segna solo `today`: lo scorrimento
@@ -217,7 +267,7 @@ pub fn daily_update(conn: &mut Connection, today: NaiveDate) -> rusqlite::Result
                 pranzo = shift(pranzo, p.pranzo_default);
                 cena = shift(cena, p.cena_default);
                 dormire = shift(dormire, p.dormire_default);
-                macchina = shift(macchina, 0);
+                macchina = shift(macchina, p.macchina_default);
             }
             tx.execute(
                 "UPDATE presenza SET pranzo = ?, cena = ?, dormire = ?, macchina = ? WHERE id = ?",
@@ -335,6 +385,49 @@ mod tests {
         assert_eq!(person(&conn, "Marco").pranzo, 0b0100001);
         // Lucia non ha default: tutto a zero
         assert_eq!(person(&conn, "Lucia").cena, 0);
+    }
+
+    /// Cambiare un default non tocca i giorni già in tabella, solo quelli nuovi.
+    #[test]
+    fn toggle_default_only_changes_new_days() {
+        let mut conn = fresh();
+        let id = person(&conn, "Marco").id;
+        conn.execute("UPDATE presenza SET dormire = 127 WHERE id = ?", [id])
+            .unwrap();
+        daily_update(&mut conn, date("2026-12-07")).unwrap();
+        // via il dormire della domenica (6): i giorni in tabella restano tutti sì
+        assert_eq!(
+            toggle_default(&conn, Kind::Dormire, 6, id).unwrap(),
+            Some(false)
+        );
+        let m = person(&conn, "Marco");
+        assert_eq!((m.dormire_default, m.dormire), (63, 127));
+        // lunedì 7/12 → martedì 8/12: il giorno nuovo è lunedì 14/12, dormire sì
+        daily_update(&mut conn, date("2026-12-08")).unwrap();
+        assert_eq!(person(&conn, "Marco").dormire, 127);
+        // ... → lunedì 14/12: il giorno nuovo è domenica 20/12, dormire no
+        daily_update(&mut conn, date("2026-12-14")).unwrap();
+        assert_eq!(person(&conn, "Marco").dormire, 0b011_1111);
+        // macchina fissa il sabato: arriva con il primo sabato nuovo
+        assert_eq!(
+            toggle_default(&conn, Kind::Macchina, 5, id).unwrap(),
+            Some(true)
+        );
+        assert_eq!(person(&conn, "Marco").macchina, 0);
+        // lunedì 14/12 → domenica 20/12: il giorno nuovo è sabato 26/12
+        daily_update(&mut conn, date("2026-12-20")).unwrap();
+        assert_eq!(person(&conn, "Marco").macchina, 1 << 6);
+        assert_eq!(toggle_default(&conn, Kind::Pranzo, 0, 999).unwrap(), None);
+    }
+
+    #[test]
+    fn patente() {
+        let conn = fresh();
+        let id = person(&conn, "Paolo").id;
+        assert_eq!(toggle_patente(&conn, id).unwrap(), Some(false));
+        assert!(!person(&conn, "Paolo").patente);
+        assert_eq!(toggle_patente(&conn, id).unwrap(), Some(true));
+        assert_eq!(toggle_patente(&conn, 999).unwrap(), None);
     }
 
     /// Pi spento per tre giorni: tre scorrimenti, ognuno con il suo giorno della settimana.

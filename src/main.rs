@@ -8,6 +8,11 @@
 //!   persona con id 2; risponde come `/aggiorna`
 //! - `POST /update` `{"data": {"value": "pranzo-3-2"}}` → come `/toggle`, ma risponde
 //!   con un redirect a `/presenza`, come `app.py` (per le pagine vecchie ancora aperte)
+//! - `GET  /configurazione` → la pagina dei valori fissi: per ogni persona i giorni della
+//!   settimana in cui pranzo, cena, dormire e macchina sono sì da soli, e la patente
+//! - `POST /default` `{"id": 1, "kind": "dormire", "weekday": 0}` → inverte il dormire fisso
+//!   del lunedì (0) della persona 1, solo per i giorni nuovi; risponde come `/aggiorna`
+//! - `POST /patente` `{"id": 1}` → inverte la patente della persona 1; risponde come `/aggiorna`
 //! - `GET  /version` → versione del programma (usata da `tools/install-release.sh`)
 //! - `GET  /` → `/presenza`; `/manifest.webmanifest` e le icone per installarla come app
 //!   sul telefono (Aggiungi a schermata Home)
@@ -188,6 +193,90 @@ async fn toggle(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response
     Ok(no_cache(Json(state_json(&people))))
 }
 
+async fn configurazione(State(st): State<Arc<AppState>>) -> Result<Response, AppError> {
+    let people = st.with_db(|c| db::load(c)).await?;
+    let data = state_json(&people).to_string().replace('<', "\\u003c");
+    let html = include_str!("../assets/configurazione.html")
+        .replace("{{VERSION}}", VERSION)
+        .replace("{{DATA}}", &data);
+    Ok(no_cache(Html(html)))
+}
+
+fn person_id(req: &Value) -> Result<i64, AppError> {
+    req["id"].as_i64().ok_or_else(|| bad("manca 'id'"))
+}
+
+fn not_found(id: i64) -> AppError {
+    AppError(
+        StatusCode::NOT_FOUND,
+        format!("nessuna persona con id {id}"),
+    )
+}
+
+/// Inverte un valore fisso: `{"id", "kind", "weekday"}` (0 = lunedì).
+async fn toggle_default(
+    State(st): State<Arc<AppState>>,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req = parse_json(&body)?;
+    let id = person_id(&req)?;
+    let kind = req["kind"]
+        .as_str()
+        .and_then(Kind::parse)
+        .ok_or_else(|| bad("'kind' non valido"))?;
+    let weekday = req["weekday"]
+        .as_u64()
+        .filter(|w| *w < u64::from(DAYS))
+        .ok_or_else(|| bad("'weekday' non valido (0 = lunedì ... 6 = domenica)"))?
+        as u32;
+    let (on, people) = st
+        .with_db(move |c| {
+            let on = db::toggle_default(c, kind, weekday, id)?;
+            Ok((on, db::load(c)?))
+        })
+        .await?;
+    let on = on.ok_or_else(|| not_found(id))?;
+    if let Some(p) = people.iter().find(|p| p.id == id) {
+        const NAMES: [&str; 7] = [
+            "lunedì",
+            "martedì",
+            "mercoledì",
+            "giovedì",
+            "venerdì",
+            "sabato",
+            "domenica",
+        ];
+        let now = if on { "sì" } else { "no" };
+        tracing::info!(
+            "{}: {} fisso il {} → {now}",
+            p.name,
+            kind.column(),
+            NAMES[weekday as usize]
+        );
+    }
+    Ok(no_cache(Json(state_json(&people))))
+}
+
+/// Inverte la patente: `{"id"}`.
+async fn toggle_patente(
+    State(st): State<Arc<AppState>>,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req = parse_json(&body)?;
+    let id = person_id(&req)?;
+    let (on, people) = st
+        .with_db(move |c| {
+            let on = db::toggle_patente(c, id)?;
+            Ok((on, db::load(c)?))
+        })
+        .await?;
+    let on = on.ok_or_else(|| not_found(id))?;
+    if let Some(p) = people.iter().find(|p| p.id == id) {
+        tracing::info!("{}: patente → {}", p.name, if on { "sì" } else { "no" });
+    }
+    Ok(no_cache(Json(state_json(&people))))
+}
+
 /// L'endpoint di `app.py`: stesso corpo e stesso redirect.
 async fn update(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
     let req = parse_json(&body)?;
@@ -234,6 +323,9 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/aggiorna", get(aggiorna))
         .route("/toggle", post(toggle))
         .route("/update", post(update))
+        .route("/configurazione", get(configurazione))
+        .route("/default", post(toggle_default))
+        .route("/patente", post(toggle_patente))
         .route("/version", get(|| async { VERSION }))
         .route(
             "/manifest.webmanifest",
@@ -514,6 +606,50 @@ mod tests {
             day_of(Local::now().naive_local())
                 .format("%Y-%m-%d")
                 .to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn configuration() {
+        let (_dir, app) = setup();
+        let (status, _, html) = call(&app, "GET", "/configurazione", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(r#""dormireDefault":127"#));
+        assert!(!html.contains("{{"));
+
+        let (status, _, body) = call(
+            &app,
+            "POST",
+            "/default",
+            r#"{"id":1,"kind":"dormire","weekday":6}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["presenze"][0]["dormireDefault"], 63);
+
+        let (_, _, body) = call(&app, "POST", "/patente", r#"{"id":5}"#).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["presenze"][4]["patente"], false);
+
+        for bad in [
+            r#"{"id":1,"kind":"dormire","weekday":7}"#,
+            r#"{"id":1,"kind":"colazione","weekday":1}"#,
+            r#"{"kind":"dormire","weekday":1}"#,
+        ] {
+            assert_eq!(
+                call(&app, "POST", "/default", bad).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let missing = r#"{"id":99,"kind":"dormire","weekday":1}"#;
+        assert_eq!(
+            call(&app, "POST", "/default", missing).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "POST", "/patente", r#"{"id":99}"#).await.0,
+            StatusCode::NOT_FOUND
         );
     }
 

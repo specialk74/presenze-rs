@@ -15,7 +15,8 @@
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #212529; background: #fff; }
-  nav { background: #212529; color: #fff; padding: .6rem 1rem; font-size: 1.25rem; }
+  nav { background: #212529; color: #fff; padding: .6rem 1rem; font-size: 1.25rem; display: flex; justify-content: space-between; align-items: center; }
+  nav a { color: #fff; font-size: 1rem; text-decoration: none; border: 1px solid #6c757d; border-radius: 6px; padding: .15rem .5rem; }
   #riepilogo { padding: .4rem .6rem; line-height: 1.5; }
   #riepilogo div:empty { display: none; }
   #errore { display: none; margin: .4rem .6rem; padding: .4rem .6rem; border-radius: 6px; background: #f8d7da; color: #842029; }
@@ -37,7 +38,7 @@
 </style>
 </head>
 <body>
-<nav>PresenzaApp - v {{VERSION}}</nav>
+<nav><span>PresenzaApp - v {{VERSION}}</span><a href="/configurazione" title="Valori fissi">⚙ Fissi</a></nav>
 <div id="errore"></div>
 <div id="riepilogo">
   <div id="pranzoAll"></div>

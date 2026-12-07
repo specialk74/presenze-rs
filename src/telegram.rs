@@ -201,6 +201,7 @@ mod tests {
             pranzo_default: 0,
             cena_default: 0,
             dormire_default: 0,
+            macchina_default: 0,
         }
     }
 

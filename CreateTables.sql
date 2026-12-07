@@ -4,8 +4,9 @@
 --
 -- pranzo, cena, dormire, macchina: un bit per giorno, bit 0 = oggi ... bit 6 = fra sei
 -- giorni. Ogni giorno alle 10 del mattino i bit scorrono di uno (src/db.rs, daily_update).
--- pranzoDefault, cenaDefault, dormireDefault: un bit per giorno della settimana,
--- bit 0 = lunedì ... bit 6 = domenica; dicono come si riempie il giorno nuovo.
+-- pranzoDefault, cenaDefault, dormireDefault, macchinaDefault: un bit per giorno della
+-- settimana, bit 0 = lunedì ... bit 6 = domenica; dicono come si riempie il giorno nuovo
+-- (si cambiano dalla pagina /configurazione).
 -- patente: 1 = può usare la macchina (righe "M" nella pagina).
 
 DROP TABLE IF EXISTS presenza;
@@ -22,6 +23,7 @@ CREATE TABLE presenza (
 	pranzoDefault INTEGER NOT NULL DEFAULT 0,
 	cenaDefault INTEGER NOT NULL DEFAULT 0,
 	dormireDefault INTEGER NOT NULL DEFAULT 0,
+	macchinaDefault INTEGER NOT NULL DEFAULT 0,
 	lastupdate DATE NOT NULL DEFAULT (datetime())
 );
 

@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PresenzaApp - Valori fissi</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#212529">
+<meta name="color-scheme" content="light">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #212529; background: #fff; }
+  nav { background: #212529; color: #fff; padding: .6rem 1rem; font-size: 1.25rem; display: flex; justify-content: space-between; align-items: center; }
+  nav a { color: #fff; font-size: 1rem; text-decoration: none; border: 1px solid #6c757d; border-radius: 6px; padding: .15rem .5rem; }
+  #spiegazione { padding: .5rem .6rem; font-size: .9em; line-height: 1.4; color: #444; }
+  #errore { display: none; margin: .4rem .6rem; padding: .4rem .6rem; border-radius: 6px; background: #f8d7da; color: #842029; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  col.nome { width: 22%; }
+  th { font-weight: 600; text-align: center; padding: .3rem 0; }
+  td { text-align: center; padding: 2px 0; }
+  td.nome { padding: 0 .2rem; font-weight: 500; overflow-wrap: anywhere; }
+  td.nome button { display: block; margin: .35rem auto 0; width: auto; padding: .15rem .4rem; font-size: .7em; }
+  tbody.persona:nth-of-type(odd) { background: #D6EEEE; }
+  tbody.persona tr:first-child td { padding-top: 6px; }
+  tbody.persona tr:last-child td { padding-bottom: 6px; }
+  tbody.persona + tbody.persona tr:first-child td { border-top: 3px solid #000; }
+  button { font: inherit; font-size: .8em; width: min(2.4em, 92%); min-height: 1.9em; padding: 0; border: 0; border-radius: 8px; color: #fff; cursor: pointer; }
+  button.si { background: green; }
+  button.no { background: red; }
+  button.attesa { opacity: .6; }
+</style>
+</head>
+<body>
+<nav><span>Valori fissi</span><a href="/presenza">← Presenze</a></nav>
+<div id="spiegazione">
+  Verde: quel giorno della settimana è <b>sì</b> da solo (P pranzo, C cena, D dormire, M macchina).
+  Ogni mattina alle 10 il giorno nuovo (fra sei giorni) viene riempito così. Un cambio vale
+  solo per i giorni nuovi: quelli già in tabella si cambiano dalla pagina delle presenze.
+</div>
+<div id="errore"></div>
+<table id="tabella"></table>
+<script id="data" type="application/json">{{DATA}}</script>
+<script>
+"use strict";
+let people = JSON.parse(document.getElementById("data").textContent).presenze;
+const KINDS = [["pranzo", "P"], ["cena", "C"], ["dormire", "D"], ["macchina", "M"]];
+// bit 0 = lunedì
+const WEEKDAYS = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"];
+let busy = false;
+
+function el(tag, props, children) {
+  const e = document.createElement(tag);
+  Object.assign(e, props || {});
+  for (const c of children || []) e.append(c);
+  return e;
+}
+
+function render() {
+  const table = document.getElementById("tabella");
+  table.replaceChildren();
+  const cols = el("colgroup", {}, [el("col", { className: "nome" })]);
+  const head = el("tr", {}, [el("th")]);
+  for (const w of WEEKDAYS) {
+    cols.append(el("col"));
+    head.append(el("th", { textContent: w }));
+  }
+  table.append(cols, el("thead", {}, [head]));
+  for (const p of people) {
+    const kinds = KINDS.filter(([kind]) => kind !== "macchina" || p.patente);
+    const body = el("tbody", { className: "persona" });
+    kinds.forEach(([kind, letter], row) => {
+      const tr = el("tr");
+      if (row === 0) {
+        const patente = el("button", {
+          className: p.patente ? "si" : "no",
+          textContent: p.patente ? "Patente: sì" : "Patente: no",
+          title: "Righe della macchina (M) per " + p.name,
+        });
+        patente.addEventListener("click", () => send(patente, "/patente", { id: p.id }));
+        tr.append(el("td", { className: "nome", rowSpan: kinds.length }, [p.name, patente]));
+      }
+      for (let w = 0; w < 7; w++) {
+        const on = (p[kind + "Default"] & (1 << w)) !== 0;
+        const b = el("button", {
+          className: on ? "si" : "no",
+          textContent: letter,
+          title: p.name + ": " + kind + " il " + WEEKDAYS[w] + (on ? " sì" : " no"),
+        });
+        b.addEventListener("click", () => send(b, "/default", { id: p.id, kind: kind, weekday: w }));
+        tr.append(el("td", {}, [b]));
+      }
+      body.append(tr);
+    });
+    table.append(body);
+  }
+}
+
+function showError(text) {
+  const e = document.getElementById("errore");
+  e.textContent = text;
+  e.style.display = text ? "block" : "none";
+}
+
+async function send(button, url, body) {
+  if (busy) return;
+  busy = true;
+  button.classList.add("attesa");
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json; charset=UTF-8" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "errore " + res.status);
+    people = data.presenze;
+    showError("");
+  } catch (e) {
+    showError("Non salvato: " + e.message);
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
+render();
+</script>
+</body>
+</html>

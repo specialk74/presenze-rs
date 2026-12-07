@@ -16,6 +16,9 @@ oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Pytho
 | `GET /aggiorna` | `{"giorno": "AAAA-MM-GG", "presenze": [...]}`: il giorno in corso (comincia alle 10) e lo stato di tutti |
 | `POST /toggle` | `{"value": "pranzo-3-2"}` → inverte il pranzo fra 3 giorni della persona con id 2; risponde come `/aggiorna` |
 | `POST /update` | `{"data": {"value": "pranzo-3-2"}}`, la richiesta della pagina di `app.py`: stessa cosa, risponde con un redirect a `/presenza` |
+| `GET /configurazione` | i **valori fissi** (link "⚙ Fissi" nella pagina): per ogni persona e giorno della settimana, se pranzo, cena, dormire e macchina sono sì da soli; e la patente |
+| `POST /default` | `{"id": 1, "kind": "dormire", "weekday": 0}` → inverte il dormire fisso del lunedì (0 = lunedì ... 6 = domenica) della persona 1, solo per i giorni nuovi |
+| `POST /patente` | `{"id": 1}` → inverte la patente della persona 1 |
 | `GET /version` | versione del programma |
 | `GET /` | → `/presenza`; manifest e icone per installarla come app sul telefono |
 
@@ -47,13 +50,14 @@ oggi, bit 6 = fra sei giorni); `pranzoDefault`, `cenaDefault`, `dormireDefault` 
 giorno della settimana (bit 0 = lunedì). Ogni giorno alle 10 del mattino i bit scorrono di uno e il giorno nuovo
 prende il default del suo giorno della settimana, come in `update.py`.
 
-All'avvio il server aggiunge quello che manca, senza toccare i dati: la colonna `patente`
-(se non c'era, 0 per tutti) e la tabella `daily_update`, con il giorno dell'ultimo
-scorrimento. Per dare la macchina a qualcuno:
+All'avvio il server aggiunge quello che manca, senza toccare i dati: le colonne `patente` e
+`macchinaDefault` (se non c'erano, 0 per tutti) e la tabella `daily_update`, con il giorno
+dell'ultimo scorrimento.
 
-```sh
-sqlite3 /home/pi/Presenza/database.db "UPDATE presenza SET patente = 1 WHERE name IN ('Marco', 'Lucia')"
-```
+I valori fissi (`pranzoDefault`, `cenaDefault`, `dormireDefault`, `macchinaDefault`) e la
+patente si cambiano dalla pagina `/configurazione`. Un cambio vale solo per i giorni nuovi,
+quelli che entrano in tabella ogni mattina alle 10: i sette giorni già in tabella restano come
+sono (si cambiano dalla pagina delle presenze), quindi si vede del tutto dopo una settimana.
 
 Il giorno dell'app comincia alle 10 del mattino, non a mezzanotte: fino alle 10 la prima
 colonna ("oggi") è ancora il giorno prima, bloccata tranne il dormire, e sopra c'è il
@@ -66,7 +70,7 @@ Differenze rispetto al Python:
 - i giorni scorrono alle 10 del mattino, non a mezzanotte (vedi sopra);
 - se il Pi resta spento all'ora dello scorrimento, alla riaccensione i giorni scorrono per tutti i giorni
   persi (prima si perdevano);
-- anche `macchina` scorre ogni giorno (senza default): `update.py` la lasciava ferma, così una
+- anche `macchina` scorre ogni giorno, con il suo valore fisso (`macchinaDefault`): `update.py` la lasciava ferma, così una
   prenotazione della macchina restava sul giorno sbagliato;
 - un id con più di una cifra funziona (`app.py` leggeva solo la prima);
 - il bottone viene controllato dal server (cosa, giorno 0–6, persona esistente);
