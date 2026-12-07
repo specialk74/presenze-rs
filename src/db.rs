@@ -264,7 +264,7 @@ mod tests {
             names,
             ["Marco", "Simona", "Lucia", "Gabriele", "Paolo", "Michele"]
         );
-        assert!(people[0].patente && !people[1].patente);
+        assert!(people.iter().all(|p| p.patente));
         assert_eq!(people[0].pranzo_default, 96);
     }
 

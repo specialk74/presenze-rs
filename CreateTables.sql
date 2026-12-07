@@ -32,8 +32,8 @@ CREATE TABLE daily_update (
 );
 
 INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Marco',    1, 96, 127, 127);
-INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Simona',   0, 96, 127, 127);
+INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Simona',   1, 96, 127, 127);
 INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Lucia',    1, 0, 0, 0);
 INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Gabriele', 1, 0, 0, 0);
-INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Paolo',    0, 0, 0, 0);
-INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Michele',  0, 96, 127, 127);
+INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Paolo',    1, 0, 0, 0);
+INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Michele',  1, 96, 127, 127);
