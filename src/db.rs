@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::Serialize;
 
@@ -57,6 +57,10 @@ CREATE TABLE IF NOT EXISTS telegram (
 	utente INTEGER PRIMARY KEY,
 	persona INTEGER NOT NULL,
 	nome TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS promemoria (
+	tipo TEXT PRIMARY KEY,
+	ora TEXT NOT NULL
 );
 ";
 
@@ -439,6 +443,33 @@ pub fn unlink_telegram(conn: &Connection, utente: i64) -> rusqlite::Result<bool>
     Ok(conn.execute("DELETE FROM telegram WHERE utente = ?", [utente])? == 1)
 }
 
+/// Gli orari dei promemoria cambiati dalla pagina (tabella `promemoria`, `HH:MM`): per
+/// quelli che mancano vale l'orario di sempre.
+pub fn reminder_times(conn: &Connection) -> rusqlite::Result<Vec<(Kind, NaiveTime)>> {
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT tipo, ora FROM promemoria")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(kind, at)| {
+            Some((
+                Kind::parse(&kind)?,
+                NaiveTime::parse_from_str(&at, "%H:%M").ok()?,
+            ))
+        })
+        .collect())
+}
+
+pub fn set_reminder_time(conn: &Connection, kind: Kind, at: NaiveTime) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO promemoria (tipo, ora) VALUES (?1, ?2)
+         ON CONFLICT (tipo) DO UPDATE SET ora = excluded.ora",
+        [kind.column(), &at.format("%H:%M").to_string()],
+    )?;
+    Ok(())
+}
+
 /// Fa scorrere i bit fino a `today`, una volta per ogni giorno passato dall'ultima
 /// volta (anche se il Pi è rimasto spento), come faceva `update.py` (a mezzanotte):
 /// il giorno nuovo (bit 6) prende il default del suo giorno della settimana. Anche
@@ -577,6 +608,18 @@ mod tests {
             .unwrap();
         assert_eq!(person(&conn, "Maria").pranzo, 0);
         assert_eq!(person(&conn, "Marco").id, p.id);
+    }
+
+    #[test]
+    fn reminder_times_are_saved() {
+        let conn = fresh();
+        assert_eq!(reminder_times(&conn).unwrap(), []);
+        let t = |s| NaiveTime::parse_from_str(s, "%H:%M").unwrap();
+        set_reminder_time(&conn, Kind::Cena, t("17:00")).unwrap();
+        set_reminder_time(&conn, Kind::Cena, t("17:45")).unwrap();
+        conn.execute("INSERT INTO promemoria VALUES ('pranzo', 'boh')", [])
+            .unwrap();
+        assert_eq!(reminder_times(&conn).unwrap(), [(Kind::Cena, t("17:45"))]);
     }
 
     /// Il database di CreateTables.sql è già giusto: niente copia.

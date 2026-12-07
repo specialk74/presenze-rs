@@ -43,6 +43,10 @@
   #aggiungi { display: flex; gap: .4rem; margin: .6rem; }
   #aggiungi input { flex: 1; font: inherit; padding: .3rem .4rem; border: 1px solid #adb5bd; border-radius: 6px; min-width: 0; }
   #aggiungi button { background: green; }
+  #orari { margin: 0 .6rem; }
+  #orari label { display: flex; align-items: center; justify-content: space-between; padding: .35rem 0; border-bottom: 1px solid #ddd; }
+  #orari input { font: inherit; padding: .2rem .3rem; border: 1px solid #adb5bd; border-radius: 6px; }
+  #orari small { display: block; color: #555; font-size: .8em; }
 </style>
 </head>
 <body>
@@ -54,6 +58,12 @@
 </div>
 <div id="errore"></div>
 <table id="tabella"></table>
+<h2>Promemoria su Telegram</h2>
+<div style="padding: 0 .6rem; font-size: .9em; color: #444;">
+  A che ora arriva il promemoria (solo se qualcuno non c'è). Un cambio vale da subito: se il
+  promemoria di oggi è già partito, il nuovo orario vale da domani.
+</div>
+<div id="orari"></div>
 <h2>Persone</h2>
 <div id="spiegazione-persone" style="padding: 0 .6rem; font-size: .9em; color: #444;">
   Frecce per l'ordine nella pagina. Sotto il nome, gli account Telegram che rispondono ai
@@ -72,6 +82,9 @@ const initial = JSON.parse(document.getElementById("data").textContent);
 let people = initial.presenze;
 // gli account Telegram collegati: [{utente, persona, nome}]
 let links = initial.telegram || [];
+// gli orari dei promemoria: [{kind, ora, min, max}]
+let times = initial.promemoria || [];
+const REMINDER_NAMES = { pranzo: "Pranzo", cena: "Cena", dormire: "Dormire" };
 const KINDS = [["pranzo", "P"], ["cena", "C"], ["dormire", "D"], ["macchina", "M"]];
 // bit 0 = lunedì
 const WEEKDAYS = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"];
@@ -122,7 +135,24 @@ function render() {
     });
     table.append(body);
   }
-  renderPeople();
+    renderPeople();
+  renderTimes();
+}
+
+function renderTimes() {
+  const box = document.getElementById("orari");
+  box.replaceChildren();
+  for (const t of times) {
+    const input = el("input", { type: "time", value: t.ora, min: t.min, max: t.max, required: true });
+    input.addEventListener("change", () => {
+      if (input.value && input.value !== t.ora) send(input, "/promemoria", { kind: t.kind, ora: input.value });
+    });
+    const hint = t.kind === "dormire" ? "dalle " + t.min + " a mezzanotte" : "dalle " + t.min + " alle " + t.max;
+    box.append(el("label", {}, [
+      el("span", {}, [REMINDER_NAMES[t.kind] || t.kind, el("small", { textContent: hint })]),
+      input,
+    ]));
+  }
 }
 
 function renderPeople() {
@@ -197,6 +227,7 @@ async function send(button, url, body) {
     if (!res.ok) throw new Error(data.error || "errore " + res.status);
     people = data.presenze;
     if (data.telegram) links = data.telegram;
+    if (data.promemoria) times = data.promemoria;
     showError("");
     return true;
   } catch (e) {

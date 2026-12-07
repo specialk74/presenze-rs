@@ -13,6 +13,7 @@
 DROP TABLE IF EXISTS presenza;
 DROP TABLE IF EXISTS daily_update;
 DROP TABLE IF EXISTS telegram;
+DROP TABLE IF EXISTS promemoria;
 
 CREATE TABLE presenza (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -41,6 +42,13 @@ CREATE TABLE telegram (
 	utente INTEGER PRIMARY KEY,
 	persona INTEGER NOT NULL,
 	nome TEXT NOT NULL DEFAULT ''
+);
+
+-- gli orari dei promemoria su Telegram cambiati dalla pagina /configurazione (HH:MM);
+-- senza riga, l'orario di sempre (pranzo 11:00, cena 17:30, dormire 20:30)
+CREATE TABLE promemoria (
+	tipo TEXT PRIMARY KEY,
+	ora TEXT NOT NULL
 );
 
 INSERT INTO presenza (name, patente, pranzoDefault, cenaDefault, dormireDefault) VALUES ('Marco',    1, 96, 127, 127);

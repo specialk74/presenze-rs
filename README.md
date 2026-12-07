@@ -8,7 +8,7 @@ oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Pytho
 |---|---|
 | `app.py` (Flask), servizio `presenza` | `presenza`, stesso servizio, stessa porta (9096), stesso database |
 | `update.py`, da cron `@daily` | `--daily-update`: alle 10 del mattino fa scorrere i giorni |
-| `telegram_bot.py --message=1/2/3`, da cron alle 11:00, 17:30, 20:30 | `--telegram`: stessi orari, stessi messaggi, più i pulsanti per rispondere (vedi sotto) |
+| `telegram_bot.py --message=1/2/3`, da cron alle 11:00, 17:30, 20:30 | `--telegram`: stessi orari (si cambiano dalla pagina ⚙ Fissi), stessi messaggi, più i pulsanti per rispondere (vedi sotto) |
 
 | Endpoint | |
 |---|---|
@@ -23,6 +23,7 @@ oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Pytho
 | `POST /persona/nome` | `{"id": 1, "name": "Marco"}` → cambia il nome |
 | `POST /persona/sposta` | `{"id": 1, "su": true}` → la sposta di un posto, su o giù, nell'ordine della pagina |
 | `POST /persona/elimina` | `{"id": 1}` → la toglie, con i suoi collegamenti a Telegram |
+| `POST /promemoria` | `{"kind": "cena", "ora": "17:45"}` → l'orario del promemoria su Telegram: dalle 10 a prima della chiusura (pranzo 12:00, cena 18:30; dormire fino a mezzanotte) |
 | `POST /telegram/scollega` | `{"utente": 123}` → scollega un account Telegram dalla sua persona |
 | `GET /version` | versione del programma |
 | `GET /` | → `/presenza`; manifest e icone per installarla come app sul telefono |
@@ -48,7 +49,16 @@ HTTP = <link alla pagina, in fondo al promemoria>
 
 Log: `RUST_LOG=presenza=debug`; sul Pi `journalctl -u presenza`.
 
+## Orari dei promemoria
+
+Di base pranzo alle 11:00, cena alle 17:30, dormire alle 20:30 (quelli di `telegram_bot.py`);
+si cambiano dalla pagina ⚙ Fissi e restano nella tabella `promemoria`. Il testo dice quanto
+manca alla chiusura ("Mancano 30 minuti alla chiusura per prenotarsi il pranzo..."); alle ore
+di sempre è quello di prima. Un promemoria parte una volta al giorno, nei 10 minuti dopo il
+suo orario: se quello di oggi è già partito, il nuovo orario vale da domani.
+
 ## Rispondere da Telegram
+
 
 Sotto ogni promemoria ci sono due pulsanti, **✅ Ci sono** e **❌ Non ci sono**, e il messaggio
 dice chi c'è e chi no. Chi preme cambia la sua riga di oggi (come il bottone nella pagina) e

@@ -29,43 +29,103 @@ use serde_json::{Value, json};
 
 use crate::db::{self, Kind, Person, day_of};
 
-/// Un promemoria: per cosa, a che ora (un'ora prima della chiusura nella pagina).
+/// Un promemoria: per cosa, a che ora.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reminder {
     pub kind: Kind,
     pub at: NaiveTime,
 }
 
-/// Gli orari di `telegram_bot.py --message=1|2|3` nel crontab del Pi.
-pub fn reminders() -> [Reminder; 3] {
-    let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).expect("orario valido");
+fn hm(h: u32, m: u32) -> NaiveTime {
+    NaiveTime::from_hms_opt(h, m, 0).expect("orario valido")
+}
+
+/// Gli orari di sempre, quelli di `telegram_bot.py --message=1|2|3` nel crontab del Pi
+/// (un'ora prima della chiusura): valgono finché non si cambiano dalla pagina.
+pub fn default_reminders() -> [Reminder; 3] {
     [
         Reminder {
             kind: Kind::Pranzo,
-            at: t(11, 0),
+            at: hm(11, 0),
         },
         Reminder {
             kind: Kind::Cena,
-            at: t(17, 30),
+            at: hm(17, 30),
         },
         Reminder {
             kind: Kind::Dormire,
-            at: t(20, 30),
+            at: hm(20, 30),
         },
     ]
 }
 
+/// Gli orari in uso: quelli di sempre, con i cambi fatti dalla pagina (tabella `promemoria`).
+pub fn reminders(conn: &rusqlite::Connection) -> rusqlite::Result<[Reminder; 3]> {
+    let mut all = default_reminders();
+    for (kind, at) in db::reminder_times(conn)? {
+        if let Some(r) = all.iter_mut().find(|r| r.kind == kind) {
+            r.at = at;
+        }
+    }
+    Ok(all)
+}
+
+/// Fino a che ora si prenota oggi `kind` nella pagina (il dormire sempre: `None`).
+pub fn closing(kind: Kind) -> Option<NaiveTime> {
+    match kind {
+        Kind::Pranzo => Some(hm(12, 0)),
+        Kind::Cena => Some(hm(18, 30)),
+        Kind::Dormire | Kind::Macchina => None,
+    }
+}
+
+/// Gli orari possibili per il promemoria di `kind`: dalle 10 (prima il giorno dell'app è
+/// ancora ieri) a prima della chiusura; il dormire fino a mezzanotte.
+pub fn time_range(kind: Kind) -> (NaiveTime, NaiveTime) {
+    let last = closing(kind).map_or(hm(23, 59), |c| c - chrono::Duration::minutes(1));
+    (hm(db::DAY_STARTS_AT, 0), last)
+}
+
+/// "Manca un'ora", "Mancano 30 minuti", "Mancano 2 ore e 15 minuti"...
+fn time_left(minutes: i64) -> String {
+    let (h, m) = (minutes / 60, minutes % 60);
+    let hours = match h {
+        0 => String::new(),
+        1 => "un'ora".into(),
+        h => format!("{h} ore"),
+    };
+    let mins = match m {
+        0 => String::new(),
+        1 => "un minuto".into(),
+        m => format!("{m} minuti"),
+    };
+    let what = match (hours.is_empty(), mins.is_empty()) {
+        (false, false) => format!("{hours} e {mins}"),
+        (false, true) => hours,
+        _ => mins,
+    };
+    let verb = if minutes == 1 || h == 1 {
+        "Manca"
+    } else {
+        "Mancano"
+    };
+    format!("{verb} {what}")
+}
+
 impl Reminder {
+    /// Il testo di `telegram_bot.py` (all'orario di sempre, uguale): quanto manca alla
+    /// chiusura, e il link alla pagina.
     pub fn text(self, link: &str) -> String {
-        let what = match self.kind {
-            Kind::Pranzo => "Manca un'ora alla chiusura per prenotarsi il pranzo...",
-            Kind::Cena => "Manca un'ora alla chiusura per prenotarsi la cena...",
-            Kind::Dormire | Kind::Macchina => {
-                "Manca un'ora alla prenotazione prima di rimanere chiusi fuori..."
+        let left = |close: NaiveTime| time_left((close - self.at).num_minutes().max(1));
+        let what = match closing(self.kind) {
+            Some(close) if self.kind == Kind::Pranzo => {
+                format!("{} alla chiusura per prenotarsi il pranzo...", left(close))
             }
+            Some(close) => format!("{} alla chiusura per prenotarsi la cena...", left(close)),
+            None => "Manca un'ora alla prenotazione prima di rimanere chiusi fuori...".into(),
         };
         if link.is_empty() {
-            what.to_string()
+            what
         } else {
             format!("{what} -> {link}")
         }
@@ -75,26 +135,24 @@ impl Reminder {
     pub fn needed(self, people: &[Person]) -> bool {
         people.iter().any(|p| !p.today(self.kind))
     }
-
-    fn of(kind: Kind) -> Option<Reminder> {
-        reminders().into_iter().find(|r| r.kind == kind)
-    }
-
-    /// `pranzo`, `cena`, `dormire` (anche 1, 2, 3 come `--message` del Python).
-    pub fn parse(s: &str) -> Option<Reminder> {
-        let kind = match s {
-            "1" => Kind::Pranzo,
-            "2" => Kind::Cena,
-            "3" => Kind::Dormire,
-            s => Kind::parse(s)?,
-        };
-        Reminder::of(kind)
-    }
 }
 
-/// Il testo del messaggio: il promemoria e, sotto, chi c'è e chi no oggi.
-pub fn message(kind: Kind, link: &str, people: &[Person]) -> String {
-    let text = Reminder::of(kind).map(|r| r.text(link)).unwrap_or_default();
+/// `pranzo`, `cena`, `dormire` (anche 1, 2, 3 come `--message` del Python).
+pub fn parse_reminder(s: &str) -> Option<Kind> {
+    let kind = match s {
+        "1" => Kind::Pranzo,
+        "2" => Kind::Cena,
+        "3" => Kind::Dormire,
+        s => Kind::parse(s)?,
+    };
+    default_reminders()
+        .iter()
+        .any(|r| r.kind == kind)
+        .then_some(kind)
+}
+
+/// Il testo del messaggio: `head` (il promemoria) e, sotto, chi c'è e chi no oggi.
+pub fn message(head: &str, kind: Kind, people: &[Person]) -> String {
     let names = |here: bool| {
         let names: Vec<&str> = people
             .iter()
@@ -109,7 +167,7 @@ pub fn message(kind: Kind, link: &str, people: &[Person]) -> String {
         format!("({}): {list}", names.len())
     };
     format!(
-        "{text}\n\nCi sono {}\nNon ci sono {}",
+        "{head}\n\nCi sono {}\nNon ci sono {}",
         names(true),
         names(false)
     )
@@ -219,6 +277,14 @@ pub fn closed(kind: Kind, date: NaiveDate, now: NaiveDateTime) -> Option<&'stati
         }
         _ => None,
     }
+}
+
+/// Il testo con cui è partito un promemoria (`message` di un tocco), senza la lista di chi
+/// c'è, che si rifà.
+fn head(message: &Value) -> Option<String> {
+    let text = message["text"].as_str()?;
+    let head = text.split("\n\nCi sono ").next()?.trim();
+    (!head.is_empty()).then(|| head.to_string())
 }
 
 /// Il nome di un account Telegram (`from` di un aggiornamento), per riconoscerlo.
@@ -425,7 +491,8 @@ impl Telegram {
                 match with_db(db_path, move |c| db::telegram_person(c, user)).await? {
                     Some(persona) => {
                         let reminder = chat.zip(message);
-                        self.apply(db_path, cb_id, persona, answer, reminder, now)
+                        let head = head(&cb["message"]);
+                        self.apply(db_path, cb_id, persona, answer, reminder, head, now)
                             .await
                     }
                     None => {
@@ -465,13 +532,16 @@ impl Telegram {
                     }
                 }
                 let reminder = chat.map(|c| (c, reminder));
-                self.apply(db_path, cb_id, persona, answer, reminder, now)
+                // il testo del promemoria non c'è: quello di adesso
+                self.apply(db_path, cb_id, persona, answer, reminder, None, now)
                     .await
             }
         }
     }
 
-    /// Mette la risposta di `persona` e aggiorna il promemoria `reminder` (chat, messaggio).
+    /// Mette la risposta di `persona` e aggiorna il promemoria `reminder` (chat, messaggio),
+    /// con il suo testo `head` (se si sa).
+    #[allow(clippy::too_many_arguments)]
     async fn apply(
         &self,
         db_path: &Path,
@@ -479,15 +549,16 @@ impl Telegram {
         persona: i64,
         a: Answer,
         reminder: Option<(i64, i64)>,
+        head: Option<String>,
         now: NaiveDateTime,
     ) -> anyhow::Result<()> {
         if let Some(why) = closed(a.kind, a.date, now) {
             self.answer(cb_id, why).await;
             return Ok(());
         }
-        let people = with_db(db_path, move |c| {
+        let (people, times) = with_db(db_path, move |c| {
             db::set(c, a.kind, 0, persona, a.on)?;
-            db::load(c)
+            Ok((db::load(c)?, reminders(c)?))
         })
         .await?;
         let Some(p) = people.iter().find(|p| p.id == persona) else {
@@ -503,7 +574,11 @@ impl Telegram {
         .await;
         if let Some((chat, message)) = reminder {
             let (chat, message) = (chat.to_string(), message.to_string());
-            let text = self::message(a.kind, &self.link, &people);
+            let head = head.unwrap_or_else(|| {
+                let r = times.iter().find(|r| r.kind == a.kind);
+                r.map(|r| r.text(&self.link)).unwrap_or_default()
+            });
+            let text = self::message(&head, a.kind, &people);
             let keyboard = keyboard(a.kind, a.date).to_string();
             let query = [
                 ("chat_id", chat.as_str()),
@@ -647,7 +722,7 @@ mod tests {
 
     #[test]
     fn texts_and_times_like_the_python() {
-        let [p, c, d] = reminders();
+        let [p, c, d] = default_reminders();
         assert_eq!(p.at.to_string(), "11:00:00");
         assert_eq!(c.at.to_string(), "17:30:00");
         assert_eq!(d.at.to_string(), "20:30:00");
@@ -659,14 +734,47 @@ mod tests {
             d.text(""),
             "Manca un'ora alla prenotazione prima di rimanere chiusi fuori..."
         );
-        assert_eq!(Reminder::parse("1"), Some(p));
-        assert_eq!(Reminder::parse("cena"), Some(c));
-        assert_eq!(Reminder::parse("macchina"), None);
+        assert_eq!(
+            p.text(""),
+            "Manca un'ora alla chiusura per prenotarsi il pranzo..."
+        );
+        assert_eq!(parse_reminder("1"), Some(Kind::Pranzo));
+        assert_eq!(parse_reminder("cena"), Some(Kind::Cena));
+        assert_eq!(parse_reminder("macchina"), None);
+    }
+
+    #[test]
+    fn text_follows_the_time() {
+        let at = |kind, h, m| Reminder { kind, at: hm(h, m) };
+        let starts = |r: Reminder| r.text("").split(" alla").next().unwrap().to_string();
+        assert_eq!(starts(at(Kind::Pranzo, 11, 30)), "Mancano 30 minuti");
+        assert_eq!(starts(at(Kind::Pranzo, 11, 59)), "Manca un minuto");
+        assert_eq!(starts(at(Kind::Pranzo, 10, 0)), "Mancano 2 ore");
+        assert_eq!(starts(at(Kind::Cena, 17, 15)), "Manca un'ora e 15 minuti");
+        assert_eq!(starts(at(Kind::Cena, 15, 29)), "Mancano 3 ore e un minuto");
+        // il dormire non chiude: il testo di sempre
+        assert_eq!(
+            at(Kind::Dormire, 22, 0).text(""),
+            "Manca un'ora alla prenotazione prima di rimanere chiusi fuori..."
+        );
+        assert_eq!(time_range(Kind::Pranzo), (hm(10, 0), hm(11, 59)));
+        assert_eq!(time_range(Kind::Cena), (hm(10, 0), hm(18, 29)));
+        assert_eq!(time_range(Kind::Dormire), (hm(10, 0), hm(23, 59)));
+    }
+
+    #[test]
+    fn times_from_the_database() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::CREATE_TABLES).unwrap();
+        assert_eq!(reminders(&conn).unwrap(), default_reminders());
+        db::set_reminder_time(&conn, Kind::Dormire, hm(21, 45)).unwrap();
+        let [p, _, d] = reminders(&conn).unwrap();
+        assert_eq!((p.at, d.at), (hm(11, 0), hm(21, 45)));
     }
 
     #[test]
     fn not_needed_when_everybody_is_home() {
-        let [p, c, _] = reminders();
+        let [p, c, _] = default_reminders();
         let people = [person(1), person(0b10)];
         assert!(p.needed(&people));
         assert!(!c.needed(&people));
@@ -702,6 +810,14 @@ mod tests {
     }
 
     #[test]
+    fn head_of_a_sent_message() {
+        let head = default_reminders()[0].text("L");
+        let text = message(&head, Kind::Pranzo, &[]);
+        assert_eq!(super::head(&json!({ "text": text })), Some(head));
+        assert_eq!(super::head(&json!({})), None);
+    }
+
+    #[test]
     fn closing_times_like_the_page() {
         let d = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
         let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
@@ -722,13 +838,14 @@ mod tests {
         a.name = "Marco".into();
         let mut b = person(0);
         b.name = "Lucia".into();
-        let text = message(Kind::Pranzo, "L", &[a, b]);
+        let head = default_reminders()[0].text("L");
+        let text = message(&head, Kind::Pranzo, &[a, b]);
         assert_eq!(
             text,
             "Manca un'ora alla chiusura per prenotarsi il pranzo... -> L\n\nCi sono (1): Marco\nNon ci sono (1): Lucia"
         );
         assert!(
-            message(Kind::Cena, "", &[])
+            message("", Kind::Cena, &[])
                 .ends_with("Ci sono (0): nessuno\nNon ci sono (0): nessuno")
         );
     }

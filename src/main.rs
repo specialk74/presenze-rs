@@ -17,10 +17,13 @@
 //! - `POST /persona/nome` `{"id": 1, "name": "Marco"}` → cambia il nome
 //! - `POST /persona/sposta` `{"id": 1, "su": true}` → la sposta di un posto, su o giù
 //! - `POST /persona/elimina` `{"id": 1}` → la toglie (con i suoi collegamenti a Telegram)
+//! - `POST /promemoria` `{"kind": "cena", "ora": "17:45"}` → l'orario del promemoria su
+//!   Telegram (dalle 10 a prima della chiusura: pranzo 12:00, cena 18:30, dormire mezzanotte)
 //! - `POST /telegram/scollega` `{"utente": 123}` → scollega un account Telegram: alla
 //!   prossima risposta da un promemoria il bot gli richiede chi è
 //!
-//!   Questi ultimi rispondono come `/aggiorna`, più `"telegram"`: gli account collegati.
+//!   Questi ultimi rispondono come `/aggiorna`, più `"telegram"` (gli account collegati) e
+//!   `"promemoria"` (gli orari).
 //! - `GET  /version` → versione del programma (usata da `tools/install-release.sh`)
 //! - `GET  /` → `/presenza`; `/manifest.webmanifest` e le icone per installarla come app
 //!   sul telefono (Aggiungi a schermata Home)
@@ -50,7 +53,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use db::{Change, DAYS, Kind, Person, day_of};
-use telegram::{Reminder, Telegram};
+use telegram::Telegram;
 
 /// Versione del build: `PRESENZA_VERSION` (messa dalla pipeline con `tools/version.sh`),
 /// altrimenti quella di Cargo.toml.
@@ -196,6 +199,14 @@ async fn toggle(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response
 fn config_json(c: &Connection) -> rusqlite::Result<Value> {
     let mut v = state_json(&db::load(c)?);
     v["telegram"] = json!(db::telegram_links(c)?);
+    let hm = |t: chrono::NaiveTime| t.format("%H:%M").to_string();
+    v["promemoria"] = telegram::reminders(c)?
+        .iter()
+        .map(|r| {
+            let (min, max) = telegram::time_range(r.kind);
+            json!({ "kind": r.kind.column(), "ora": hm(r.at), "min": hm(min), "max": hm(max) })
+        })
+        .collect();
     Ok(v)
 }
 
@@ -354,6 +365,39 @@ async fn delete_person(State(st): State<Arc<AppState>>, body: Bytes) -> Result<R
     Ok(no_cache(Json(data)))
 }
 
+/// Cambia l'orario di un promemoria: `{"kind": "cena", "ora": "17:45"}`.
+async fn set_reminder_time(
+    State(st): State<Arc<AppState>>,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req = parse_json(&body)?;
+    let kind = req["kind"]
+        .as_str()
+        .and_then(telegram::parse_reminder)
+        .ok_or_else(|| bad("'kind' non valido (pranzo, cena o dormire)"))?;
+    let at = req["ora"]
+        .as_str()
+        .and_then(|s| chrono::NaiveTime::parse_from_str(s, "%H:%M").ok())
+        .ok_or_else(|| bad("'ora' non valida (HH:MM)"))?;
+    let (min, max) = telegram::time_range(kind);
+    if at < min || at > max {
+        return Err(bad(format!(
+            "il promemoria di {} va dalle {} alle {}",
+            kind.column(),
+            min.format("%H:%M"),
+            max.format("%H:%M")
+        )));
+    }
+    let data = st
+        .with_db(move |c| {
+            db::set_reminder_time(c, kind, at)?;
+            config_json(c)
+        })
+        .await?;
+    tracing::info!("promemoria {} alle {}", kind.column(), at.format("%H:%M"));
+    Ok(no_cache(Json(data)))
+}
+
 async fn unlink_telegram(
     State(st): State<Arc<AppState>>,
     body: Bytes,
@@ -428,6 +472,7 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/persona/sposta", post(move_person))
         .route("/persona/elimina", post(delete_person))
         .route("/telegram/scollega", post(unlink_telegram))
+        .route("/promemoria", post(set_reminder_time))
         .route("/version", get(|| async { VERSION }))
         .route(
             "/manifest.webmanifest",
@@ -493,29 +538,52 @@ impl Background {
             }
         }
         let Some(tg) = &self.telegram else { return };
-        for (i, r) in telegram::reminders().into_iter().enumerate() {
+        // gli orari si cambiano dalla pagina: si rileggono ogni volta
+        let path = self.db_path.clone();
+        let times =
+            match tokio::task::spawn_blocking(move || telegram::reminders(&db::open(&path)?)).await
+            {
+                Ok(Ok(times)) => times,
+                Ok(Err(e)) => {
+                    tracing::error!("orari dei promemoria: {e}");
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!("orari dei promemoria: {e}");
+                    return;
+                }
+            };
+        for (i, r) in times.into_iter().enumerate() {
             let at = now.date().and_time(r.at);
             if now < at || now >= at + REMINDER_WINDOW || self.sent[i] == Some(now.date()) {
                 continue;
             }
             self.sent[i] = Some(now.date());
-            if let Err(e) = remind(&self.db_path, tg, r).await {
+            if let Err(e) = remind(&self.db_path, tg, r.kind).await {
                 tracing::error!("promemoria {}: {e:#}", r.kind.column());
             }
         }
     }
 }
 
-/// Manda il promemoria `r`, se oggi manca qualcuno.
-async fn remind(db_path: &Path, tg: &Telegram, r: Reminder) -> anyhow::Result<()> {
+/// Manda il promemoria di `kind`, se oggi manca qualcuno.
+async fn remind(db_path: &Path, tg: &Telegram, kind: Kind) -> anyhow::Result<()> {
     let path = db_path.to_path_buf();
-    let people = tokio::task::spawn_blocking(move || db::load(&db::open(&path)?)).await??;
+    let (people, times) = tokio::task::spawn_blocking(move || {
+        let c = db::open(&path)?;
+        Ok::<_, rusqlite::Error>((db::load(&c)?, telegram::reminders(&c)?))
+    })
+    .await??;
+    let r = times
+        .into_iter()
+        .find(|r| r.kind == kind)
+        .context("promemoria sconosciuto")?;
     if !r.needed(&people) {
         tracing::info!("promemoria {}: ci sono tutti, non serve", r.kind.column());
         return Ok(());
     }
     let today = day_of(Local::now().naive_local());
-    let text = telegram::message(r.kind, &tg.link, &people);
+    let text = telegram::message(&r.text(&tg.link), r.kind, &people);
     tg.replace_last(&text, &telegram::keyboard(r.kind, today))
         .await?;
     tracing::info!("promemoria {} mandato", r.kind.column());
@@ -579,9 +647,9 @@ async fn main() -> anyhow::Result<()> {
     };
 
     if let Some(which) = &args.remind {
-        let r =
-            Reminder::parse(which).with_context(|| format!("promemoria '{which}' sconosciuto"))?;
-        return remind(&db_path, telegram.as_ref().expect("caricato sopra"), r).await;
+        let kind = telegram::parse_reminder(which)
+            .with_context(|| format!("promemoria '{which}' sconosciuto"))?;
+        return remind(&db_path, telegram.as_ref().expect("caricato sopra"), kind).await;
     }
 
     tracing::info!(
@@ -859,6 +927,35 @@ mod tests {
             .0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn reminder_times() {
+        let (_dir, app) = setup();
+        let (_, _, html) = call(&app, "GET", "/configurazione", "").await;
+        assert!(html.contains(r#"{"kind":"cena","max":"18:29","min":"10:00","ora":"17:30"}"#));
+        let (status, _, body) = call(
+            &app,
+            "POST",
+            "/promemoria",
+            r#"{"kind":"cena","ora":"17:45"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["promemoria"][1]["ora"], "17:45");
+        for bad in [
+            r#"{"kind":"cena","ora":"18:30"}"#,
+            r#"{"kind":"pranzo","ora":"09:59"}"#,
+            r#"{"kind":"macchina","ora":"11:00"}"#,
+            r#"{"kind":"cena","ora":"7"}"#,
+        ] {
+            assert_eq!(
+                call(&app, "POST", "/promemoria", bad).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
     }
 
     #[tokio::test]
