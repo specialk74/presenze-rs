@@ -8,7 +8,7 @@ oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Pytho
 |---|---|
 | `app.py` (Flask), servizio `presenza` | `presenza`, stesso servizio, stessa porta (9096), stesso database |
 | `update.py`, da cron `@daily` | `--daily-update`: alle 10 del mattino fa scorrere i giorni |
-| `telegram_bot.py --message=1/2/3`, da cron alle 11:00, 17:30, 20:30 | `--telegram`: stessi orari, stessi messaggi |
+| `telegram_bot.py --message=1/2/3`, da cron alle 11:00, 17:30, 20:30 | `--telegram`: stessi orari, stessi messaggi, più i pulsanti per rispondere (vedi sotto) |
 
 | Endpoint | |
 |---|---|
@@ -19,6 +19,11 @@ oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Pytho
 | `GET /configurazione` | i **valori fissi** (link "⚙ Fissi" nella pagina): per ogni persona e giorno della settimana, se pranzo, cena, dormire e macchina sono sì da soli; e la patente |
 | `POST /default` | `{"id": 1, "kind": "dormire", "weekday": 0}` → inverte il dormire fisso del lunedì (0 = lunedì ... 6 = domenica) della persona 1, solo per i giorni nuovi |
 | `POST /patente` | `{"id": 1}` → inverte la patente della persona 1 |
+| `POST /persona` | `{"name": "Nonna"}` → aggiunge una persona in fondo (con la patente, senza valori fissi) |
+| `POST /persona/nome` | `{"id": 1, "name": "Marco"}` → cambia il nome |
+| `POST /persona/sposta` | `{"id": 1, "su": true}` → la sposta di un posto, su o giù, nell'ordine della pagina |
+| `POST /persona/elimina` | `{"id": 1}` → la toglie, con i suoi collegamenti a Telegram |
+| `POST /telegram/scollega` | `{"utente": 123}` → scollega un account Telegram dalla sua persona |
 | `GET /version` | versione del programma |
 | `GET /` | → `/presenza`; manifest e icone per installarla come app sul telefono |
 
@@ -43,6 +48,24 @@ HTTP = <link alla pagina, in fondo al promemoria>
 
 Log: `RUST_LOG=presenza=debug`; sul Pi `journalctl -u presenza`.
 
+## Rispondere da Telegram
+
+Sotto ogni promemoria ci sono due pulsanti, **✅ Ci sono** e **❌ Non ci sono**, e il messaggio
+dice chi c'è e chi no. Chi preme cambia la sua riga di oggi (come il bottone nella pagina) e
+il messaggio si aggiorna; la conferma ("Marco: cena sì ✓") la vede solo lui.
+
+- Telegram dice al bot quale account ha premuto. La prima volta il bot chiede nel gruppo
+  "chi sei?" con i nomi di chi non è ancora collegato; solo quell'account può rispondere, e
+  la sua scelta vale anche per il pulsante premuto. Il collegamento resta nella tabella
+  `telegram`: dalla pagina ⚙ Fissi si vede e si scollega.
+- Valgono le stesse chiusure della pagina: pranzo fino alle 12, cena fino alle 18:30, il
+  dormire sempre (fino alle 10 del mattino dopo, quando comincia il giorno nuovo); un
+  promemoria di un giorno passato risponde "scaduto".
+- Ognuno risponde solo per sé: per gli altri c'è la pagina.
+- Il server legge i tocchi con `getUpdates` (una richiesta in uscita, nessuna porta da
+  aprire). Con lo stesso token non deve leggerli nessun altro programma, né un webhook:
+  Telegram ne serve uno solo.
+
 ## Il database
 
 Lo stesso di `app.py`. `pranzo`, `cena`, `dormire`, `macchina` hanno un bit per giorno (bit 0 =
@@ -50,9 +73,17 @@ oggi, bit 6 = fra sei giorni); `pranzoDefault`, `cenaDefault`, `dormireDefault` 
 giorno della settimana (bit 0 = lunedì). Ogni giorno alle 10 del mattino i bit scorrono di uno e il giorno nuovo
 prende il default del suo giorno della settimana, come in `update.py`.
 
-All'avvio il server aggiunge quello che manca, senza toccare i dati: le colonne `patente` e
-`macchinaDefault` (se non c'erano, 0 per tutti) e la tabella `daily_update`, con il giorno
-dell'ultimo scorrimento.
+All'avvio il server aggiunge quello che manca, senza toccare i dati: le colonne `patente`,
+`macchinaDefault` (se non c'erano, 0 per tutti) e `ordine` (l'ordine nella pagina, all'inizio
+quello degli id), la tabella `daily_update`, con il giorno dell'ultimo scorrimento, e la
+tabella `telegram` (account Telegram → persona).
+
+Se nella tabella `presenza` qualche colonna accetta ancora NULL o non ha un valore predefinito
+(il database di `app.py`: un `INSERT` a mano con solo il nome fallisce), il server la
+ricostruisce con lo schema di `CreateTables.sql`, con gli stessi dati (i NULL diventano 0).
+Prima fa una copia: `database.db.prima-schema-AAAAMMGG-HHMMSS`, accanto al database.
+
+Le persone si aggiungono, si rinominano, si spostano e si tolgono dalla pagina ⚙ Fissi.
 
 I valori fissi (`pranzoDefault`, `cenaDefault`, `dormireDefault`, `macchinaDefault`) e la
 patente si cambiano dalla pagina `/configurazione`. Un cambio vale solo per i giorni nuovi,
@@ -63,7 +94,7 @@ Il giorno dell'app comincia alle 10 del mattino, non a mezzanotte: fino alle 10 
 colonna ("oggi") è ancora il giorno prima, bloccata tranne il dormire, e sopra c'è il
 riepilogo di chi è rimasto a dormire. Il giorno in corso lo decide il server (`giorno` in `/aggiorna`), così
 pagina e scorrimento non vanno mai fuori passo. Per cambiare l'ora: `DAY_STARTS_AT` in
-`src/main.rs`.
+`src/db.rs`.
 
 Differenze rispetto al Python:
 

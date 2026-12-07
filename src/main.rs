@@ -13,13 +13,21 @@
 //! - `POST /default` `{"id": 1, "kind": "dormire", "weekday": 0}` → inverte il dormire fisso
 //!   del lunedì (0) della persona 1, solo per i giorni nuovi; risponde come `/aggiorna`
 //! - `POST /patente` `{"id": 1}` → inverte la patente della persona 1; risponde come `/aggiorna`
+//! - `POST /persona` `{"name": "Nonna"}` → aggiunge una persona in fondo
+//! - `POST /persona/nome` `{"id": 1, "name": "Marco"}` → cambia il nome
+//! - `POST /persona/sposta` `{"id": 1, "su": true}` → la sposta di un posto, su o giù
+//! - `POST /persona/elimina` `{"id": 1}` → la toglie (con i suoi collegamenti a Telegram)
+//! - `POST /telegram/scollega` `{"utente": 123}` → scollega un account Telegram: alla
+//!   prossima risposta da un promemoria il bot gli richiede chi è
+//!
+//!   Questi ultimi rispondono come `/aggiorna`, più `"telegram"`: gli account collegati.
 //! - `GET  /version` → versione del programma (usata da `tools/install-release.sh`)
 //! - `GET  /` → `/presenza`; `/manifest.webmanifest` e le icone per installarla come app
 //!   sul telefono (Aggiungi a schermata Home)
 //!
 //! In background, ogni [`TICK`]: con `--daily-update` fa scorrere i giorni alle
-//! [`DAY_STARTS_AT`] (prima `update.py` da cron, a mezzanotte), con `--telegram` manda
-//! i promemoria (prima `telegram_bot.py` da cron).
+//! [`db::DAY_STARTS_AT`] (prima `update.py` da cron, a mezzanotte), con `--telegram` manda
+//! i promemoria (prima `telegram_bot.py` da cron) e legge i tocchi sui loro pulsanti.
 
 mod db;
 mod telegram;
@@ -38,9 +46,10 @@ use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use axum::routing::{get, post};
 use chrono::{Local, NaiveDate};
 use clap::Parser;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use db::{DAYS, Kind, Person};
+use db::{Change, DAYS, Kind, Person, day_of};
 use telegram::{Reminder, Telegram};
 
 /// Versione del build: `PRESENZA_VERSION` (messa dalla pipeline con `tools/version.sh`),
@@ -49,16 +58,6 @@ pub const VERSION: &str = match option_env!("PRESENZA_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
 };
-
-/// Ora in cui comincia il giorno nuovo: fino alle 10 del mattino "oggi" è ancora il giorno
-/// prima, così si vede chi è rimasto a dormire (prima i giorni scorrevano a mezzanotte).
-const DAY_STARTS_AT: u32 = 10;
-
-/// Il giorno in corso per PresenzaApp all'ora `now`: quello del calendario dalle
-/// [`DAY_STARTS_AT`] in poi, prima quello precedente.
-fn day_of(now: chrono::NaiveDateTime) -> NaiveDate {
-    (now - chrono::Duration::hours(DAY_STARTS_AT.into())).date()
-}
 
 /// Ogni quanto si controllano l'inizio del giorno e gli orari dei promemoria.
 const TICK: Duration = Duration::from_secs(20);
@@ -193,9 +192,16 @@ async fn toggle(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response
     Ok(no_cache(Json(state_json(&people))))
 }
 
+/// Lo stato per la pagina dei valori fissi: come `/aggiorna`, più gli account Telegram.
+fn config_json(c: &Connection) -> rusqlite::Result<Value> {
+    let mut v = state_json(&db::load(c)?);
+    v["telegram"] = json!(db::telegram_links(c)?);
+    Ok(v)
+}
+
 async fn configurazione(State(st): State<Arc<AppState>>) -> Result<Response, AppError> {
-    let people = st.with_db(|c| db::load(c)).await?;
-    let data = state_json(&people).to_string().replace('<', "\\u003c");
+    let data = st.with_db(|c| config_json(c)).await?;
+    let data = data.to_string().replace('<', "\\u003c");
     let html = include_str!("../assets/configurazione.html")
         .replace("{{VERSION}}", VERSION)
         .replace("{{DATA}}", &data);
@@ -277,6 +283,97 @@ async fn toggle_patente(
     Ok(no_cache(Json(state_json(&people))))
 }
 
+/// Un nome valido: senza spazi ai lati, da 1 a 30 caratteri, senza caratteri di controllo.
+fn person_name(req: &Value) -> Result<String, AppError> {
+    let name = req["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() || name.chars().count() > 30 || name.chars().any(char::is_control) {
+        return Err(bad("il nome deve avere da 1 a 30 caratteri"));
+    }
+    Ok(name.to_string())
+}
+
+/// Esito di un cambio alle persone: lo stato per la pagina, o l'errore.
+fn changed(change: Change, id: i64, name: &str) -> Result<(), AppError> {
+    match change {
+        Change::Done => Ok(()),
+        Change::NotFound => Err(not_found(id)),
+        Change::NameTaken => Err(AppError(
+            StatusCode::CONFLICT,
+            format!("c'è già una persona di nome {name}"),
+        )),
+    }
+}
+
+async fn add_person(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
+    let name = person_name(&parse_json(&body)?)?;
+    let n = name.clone();
+    let (change, data) = st
+        .with_db(move |c| Ok((db::add_person(c, &n)?, config_json(c)?)))
+        .await?;
+    changed(change, 0, &name)?;
+    tracing::info!("persona aggiunta: {name}");
+    Ok(no_cache(Json(data)))
+}
+
+async fn rename_person(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
+    let req = parse_json(&body)?;
+    let (id, name) = (person_id(&req)?, person_name(&req)?);
+    let n = name.clone();
+    let (change, data) = st
+        .with_db(move |c| Ok((db::rename_person(c, id, &n)?, config_json(c)?)))
+        .await?;
+    changed(change, id, &name)?;
+    tracing::info!("persona {id} ora si chiama {name}");
+    Ok(no_cache(Json(data)))
+}
+
+async fn move_person(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
+    let req = parse_json(&body)?;
+    let id = person_id(&req)?;
+    let up = req["su"]
+        .as_bool()
+        .ok_or_else(|| bad("manca 'su' (true o false)"))?;
+    let (found, data) = st
+        .with_db(move |c| Ok((db::move_person(c, id, up)?, config_json(c)?)))
+        .await?;
+    if !found {
+        return Err(not_found(id));
+    }
+    Ok(no_cache(Json(data)))
+}
+
+async fn delete_person(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
+    let id = person_id(&parse_json(&body)?)?;
+    let (found, data) = st
+        .with_db(move |c| Ok((db::delete_person(c, id)?, config_json(c)?)))
+        .await?;
+    if !found {
+        return Err(not_found(id));
+    }
+    tracing::info!("persona {id} tolta");
+    Ok(no_cache(Json(data)))
+}
+
+async fn unlink_telegram(
+    State(st): State<Arc<AppState>>,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let utente = parse_json(&body)?["utente"]
+        .as_i64()
+        .ok_or_else(|| bad("manca 'utente'"))?;
+    let (found, data) = st
+        .with_db(move |c| Ok((db::unlink_telegram(c, utente)?, config_json(c)?)))
+        .await?;
+    if !found {
+        return Err(AppError(
+            StatusCode::NOT_FOUND,
+            format!("nessun account Telegram {utente}"),
+        ));
+    }
+    tracing::info!("account Telegram {utente} scollegato");
+    Ok(no_cache(Json(data)))
+}
+
 /// L'endpoint di `app.py`: stesso corpo e stesso redirect.
 async fn update(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
     let req = parse_json(&body)?;
@@ -326,6 +423,11 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/configurazione", get(configurazione))
         .route("/default", post(toggle_default))
         .route("/patente", post(toggle_patente))
+        .route("/persona", post(add_person))
+        .route("/persona/nome", post(rename_person))
+        .route("/persona/sposta", post(move_person))
+        .route("/persona/elimina", post(delete_person))
+        .route("/telegram/scollega", post(unlink_telegram))
         .route("/version", get(|| async { VERSION }))
         .route(
             "/manifest.webmanifest",
@@ -412,7 +514,10 @@ async fn remind(db_path: &Path, tg: &Telegram, r: Reminder) -> anyhow::Result<()
         tracing::info!("promemoria {}: ci sono tutti, non serve", r.kind.column());
         return Ok(());
     }
-    tg.replace_last(&r.text(&tg.link)).await?;
+    let today = day_of(Local::now().naive_local());
+    let text = telegram::message(r.kind, &tg.link, &people);
+    tg.replace_last(&text, &telegram::keyboard(r.kind, today))
+        .await?;
     tracing::info!("promemoria {} mandato", r.kind.column());
     Ok(())
 }
@@ -459,7 +564,12 @@ async fn main() -> anyhow::Result<()> {
         "manca {} (per crearne uno nuovo: --init-db)",
         db_path.display()
     );
-    db::ensure_schema(&db::open(&db_path)?)
+    // se lo schema va ricostruito, prima una copia accanto al database
+    let backup = args.path.join(format!(
+        "database.db.prima-schema-{}",
+        Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    db::ensure_schema(&db::open(&db_path)?, Some(&backup))
         .with_context(|| format!("database {}", db_path.display()))?;
 
     let telegram = if args.telegram || args.remind.is_some() {
@@ -480,6 +590,9 @@ async fn main() -> anyhow::Result<()> {
         if args.daily_update { "sì" } else { "no" },
         if telegram.is_some() { "sì" } else { "no" }
     );
+    if let Some(tg) = &telegram {
+        tokio::spawn(tg.clone().run_bot(db_path.clone()));
+    }
     if args.daily_update || telegram.is_some() {
         let bg = Background {
             db_path: db_path.clone(),
@@ -649,6 +762,101 @@ mod tests {
         );
         assert_eq!(
             call(&app, "POST", "/patente", r#"{"id":99}"#).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn people_and_telegram() {
+        let (dir, app) = setup();
+        let names = |v: &Value| -> Vec<String> {
+            v["presenze"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (status, _, body) = call(&app, "POST", "/persona", r#"{"name":"  Nonna  "}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(names(&v).last().unwrap(), "Nonna");
+        assert_eq!(v["telegram"], json!([]));
+        let nonna = v["presenze"][8]["id"].as_i64().unwrap();
+
+        assert_eq!(
+            call(&app, "POST", "/persona", r#"{"name":"Nonna"}"#)
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        for bad in [
+            r#"{"name":" "}"#,
+            r#"{}"#,
+            r#"{"name":"1234567890123456789012345678901"}"#,
+        ] {
+            assert_eq!(
+                call(&app, "POST", "/persona", bad).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        let (_, _, body) = call(
+            &app,
+            "POST",
+            "/persona/sposta",
+            &format!(r#"{{"id":{nonna},"su":true}}"#),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(names(&v)[7], "Nonna");
+
+        let (_, _, body) = call(
+            &app,
+            "POST",
+            "/persona/nome",
+            &format!(r#"{{"id":{nonna},"name":"Lina"}}"#),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(names(&v)[7], "Lina");
+
+        // un account Telegram collegato a Lina
+        let conn = db::open(&dir.path().join("database.db")).unwrap();
+        assert!(db::link_telegram(&conn, 77, nonna, "Lina T").unwrap());
+        let (_, _, html) = call(&app, "GET", "/configurazione", "").await;
+        assert!(html.contains(r#""nome":"Lina T""#));
+        let (status, _, body) = call(&app, "POST", "/telegram/scollega", r#"{"utente":77}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["telegram"],
+            json!([])
+        );
+        assert_eq!(
+            call(&app, "POST", "/telegram/scollega", r#"{"utente":77}"#)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        let (_, _, body) = call(
+            &app,
+            "POST",
+            "/persona/elimina",
+            &format!(r#"{{"id":{nonna}}}"#),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(!names(&v).contains(&"Lina".to_string()));
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/persona/elimina",
+                &format!(r#"{{"id":{nonna}}}"#)
+            )
+            .await
+            .0,
             StatusCode::NOT_FOUND
         );
     }

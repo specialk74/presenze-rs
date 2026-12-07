@@ -30,6 +30,19 @@
   button.si { background: green; }
   button.no { background: red; }
   button.attesa { opacity: .6; }
+  button:disabled { opacity: .3; cursor: default; }
+  h2 { font-size: 1.1rem; margin: 1.2rem .6rem .4rem; }
+  #persone { margin: 0 .6rem; }
+  .riga { display: flex; align-items: center; gap: .3rem; padding: .35rem 0; border-bottom: 1px solid #ddd; }
+  .riga .chi { flex: 1; font-weight: 500; overflow-wrap: anywhere; }
+  .riga .chi small { display: block; font-weight: 400; color: #555; }
+  .riga button, #aggiungi button { width: auto; min-width: 2.2em; padding: .2rem .45rem; background: #495057; }
+  .riga button.togli { background: #b02a37; }
+  .tg { display: flex; align-items: center; gap: .3rem; font-size: .85em; color: #555; margin-top: .15rem; }
+  .tg button { font-size: .8em; min-height: 1.6em; }
+  #aggiungi { display: flex; gap: .4rem; margin: .6rem; }
+  #aggiungi input { flex: 1; font: inherit; padding: .3rem .4rem; border: 1px solid #adb5bd; border-radius: 6px; min-width: 0; }
+  #aggiungi button { background: green; }
 </style>
 </head>
 <body>
@@ -41,10 +54,24 @@
 </div>
 <div id="errore"></div>
 <table id="tabella"></table>
+<h2>Persone</h2>
+<div id="spiegazione-persone" style="padding: 0 .6rem; font-size: .9em; color: #444;">
+  Frecce per l'ordine nella pagina. Sotto il nome, gli account Telegram che rispondono ai
+  promemoria per quella persona: "Scollega" se è sbagliato (alla prossima risposta il bot
+  richiede chi è).
+</div>
+<div id="persone"></div>
+<form id="aggiungi">
+  <input id="nuovo" placeholder="Nome della persona nuova" maxlength="30" autocomplete="off">
+  <button type="submit">Aggiungi</button>
+</form>
 <script id="data" type="application/json">{{DATA}}</script>
 <script>
 "use strict";
-let people = JSON.parse(document.getElementById("data").textContent).presenze;
+const initial = JSON.parse(document.getElementById("data").textContent);
+let people = initial.presenze;
+// gli account Telegram collegati: [{utente, persona, nome}]
+let links = initial.telegram || [];
 const KINDS = [["pranzo", "P"], ["cena", "C"], ["dormire", "D"], ["macchina", "M"]];
 // bit 0 = lunedì
 const WEEKDAYS = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"];
@@ -95,16 +122,69 @@ function render() {
     });
     table.append(body);
   }
+  renderPeople();
 }
+
+function renderPeople() {
+  const box = document.getElementById("persone");
+  box.replaceChildren();
+  people.forEach((p, i) => {
+    const small = (text, title, onClick, className) => {
+      const b = el("button", { type: "button", textContent: text, title: title, className: className || "" });
+      b.addEventListener("click", () => onClick(b));
+      return b;
+    };
+    const who = el("div", { className: "chi" }, [p.name]);
+    for (const l of links.filter(l => l.persona === p.id)) {
+      who.append(el("div", { className: "tg" }, [
+        "Telegram: " + l.nome,
+        small("Scollega", "Scollega " + l.nome + " da " + p.name, b => {
+          if (confirm("Scollegare l'account Telegram " + l.nome + " da " + p.name + "?")) {
+            send(b, "/telegram/scollega", { utente: l.utente });
+          }
+        }),
+      ]));
+    }
+    const up = small("↑", "Sposta su", b => send(b, "/persona/sposta", { id: p.id, su: true }));
+    const down = small("↓", "Sposta giù", b => send(b, "/persona/sposta", { id: p.id, su: false }));
+    up.disabled = i === 0;
+    down.disabled = i === people.length - 1;
+    box.append(el("div", { className: "riga" }, [
+      who,
+      up,
+      down,
+      small("✎", "Cambia il nome", b => {
+        const name = prompt("Nuovo nome per " + p.name, p.name);
+        if (name !== null && name.trim() && name.trim() !== p.name) {
+          send(b, "/persona/nome", { id: p.id, name: name.trim() });
+        }
+      }),
+      small("✕", "Togli " + p.name, b => {
+        if (confirm("Togliere " + p.name + " da PresenzaApp? Le sue presenze e i valori fissi si perdono.")) {
+          send(b, "/persona/elimina", { id: p.id });
+        }
+      }, "togli"),
+    ]));
+  });
+}
+
+document.getElementById("aggiungi").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const input = document.getElementById("nuovo");
+  const name = input.value.trim();
+  if (!name) return;
+  if (await send(ev.submitter || input, "/persona", { name: name })) input.value = "";
+});
 
 function showError(text) {
   const e = document.getElementById("errore");
   e.textContent = text;
   e.style.display = text ? "block" : "none";
+  if (text) e.scrollIntoView({ block: "center" });
 }
 
 async function send(button, url, body) {
-  if (busy) return;
+  if (busy) return false;
   busy = true;
   button.classList.add("attesa");
   try {
@@ -116,9 +196,12 @@ async function send(button, url, body) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "errore " + res.status);
     people = data.presenze;
+    if (data.telegram) links = data.telegram;
     showError("");
+    return true;
   } catch (e) {
     showError("Non salvato: " + e.message);
+    return false;
   } finally {
     busy = false;
     render();

@@ -9,16 +9,15 @@
 use std::path::Path;
 use std::time::Duration;
 
-use chrono::{Datelike, NaiveDate};
-use rusqlite::{Connection, OptionalExtension, params};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::Serialize;
 
 /// Schema completo (cancella e ricrea le tabelle): solo per `--init-db`.
 pub const CREATE_TABLES: &str = include_str!("../CreateTables.sql");
 
-/// Quello che manca viene creato all'avvio del server, senza toccare i dati.
-const ENSURE_TABLES: &str = "
-CREATE TABLE IF NOT EXISTS presenza (
+/// Le colonne di `presenza`, come in CreateTables.sql.
+const PRESENZA_COLUMNS: &str = "
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	name TEXT UNIQUE NOT NULL,
 	pranzo INTEGER NOT NULL DEFAULT 0,
@@ -30,21 +29,50 @@ CREATE TABLE IF NOT EXISTS presenza (
 	cenaDefault INTEGER NOT NULL DEFAULT 0,
 	dormireDefault INTEGER NOT NULL DEFAULT 0,
 	macchinaDefault INTEGER NOT NULL DEFAULT 0,
+	ordine INTEGER NOT NULL DEFAULT 0,
 	lastupdate DATE NOT NULL DEFAULT (datetime())
-);
+";
+
+/// Le colonne numeriche di `presenza` (tutte `INTEGER NOT NULL DEFAULT 0`).
+const INT_COLUMNS: [&str; 10] = [
+    "pranzo",
+    "cena",
+    "dormire",
+    "macchina",
+    "patente",
+    "pranzoDefault",
+    "cenaDefault",
+    "dormireDefault",
+    "macchinaDefault",
+    "ordine",
+];
+
+/// Le altre tabelle: quelle che mancano vengono create all'avvio del server.
+const OTHER_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS daily_update (
 	id INTEGER PRIMARY KEY CHECK (id = 1),
 	day TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS telegram (
+	utente INTEGER PRIMARY KEY,
+	persona INTEGER NOT NULL,
+	nome TEXT NOT NULL DEFAULT ''
 );
 ";
 
 /// Colonne aggiunte dopo la prima versione di `app.py`: se il database non le ha,
 /// vengono aggiunte (con il loro default) all'avvio.
-const ADDED_COLUMNS: &[(&str, &str)] = &[
-    ("macchina", "INTEGER NOT NULL DEFAULT 0"),
-    ("patente", "INTEGER NOT NULL DEFAULT 0"),
-    ("macchinaDefault", "INTEGER NOT NULL DEFAULT 0"),
-];
+const ADDED_COLUMNS: &[&str] = &["macchina", "patente", "macchinaDefault", "ordine"];
+
+/// Ora in cui comincia il giorno nuovo: fino alle 10 del mattino "oggi" è ancora il giorno
+/// prima, così si vede chi è rimasto a dormire (prima i giorni scorrevano a mezzanotte).
+pub const DAY_STARTS_AT: u32 = 10;
+
+/// Il giorno in corso per PresenzaApp all'ora `now`: quello del calendario dalle
+/// [`DAY_STARTS_AT`] in poi, prima quello precedente.
+pub fn day_of(now: NaiveDateTime) -> NaiveDate {
+    (now - chrono::Duration::hours(DAY_STARTS_AT.into())).date()
+}
 
 /// I giorni visibili nella pagina: oggi e i sei successivi.
 pub const DAYS: u32 = 7;
@@ -131,29 +159,76 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-/// Crea tabelle e colonne che mancano, senza toccare i dati.
-pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(ENSURE_TABLES)?;
-    let columns: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_table_info('presenza')")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    for (name, decl) in ADDED_COLUMNS {
-        if !columns.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+/// Crea tabelle e colonne che mancano, senza toccare i dati. Se `presenza` ha ancora
+/// colonne che accettano NULL o senza un default (il database di `app.py`: un INSERT a mano
+/// fallisce), la ricostruisce con lo schema giusto, dopo una copia in `backup` (se c'è).
+pub fn ensure_schema(conn: &Connection, backup: Option<&Path>) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS presenza ({PRESENZA_COLUMNS}); {OTHER_TABLES}"
+    ))?;
+    let columns = || -> rusqlite::Result<Vec<(String, bool, bool)>> {
+        conn.prepare(
+            "SELECT name, \"notnull\", dflt_value IS NOT NULL FROM pragma_table_info('presenza')",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect()
+    };
+    let has = |cols: &[(String, bool, bool)], name: &str| {
+        cols.iter().any(|(c, ..)| c.eq_ignore_ascii_case(name))
+    };
+    let cols = columns()?;
+    for name in ADDED_COLUMNS {
+        if !has(&cols, name) {
             tracing::info!("database: aggiungo la colonna {name}");
-            conn.execute_batch(&format!("ALTER TABLE presenza ADD COLUMN {name} {decl}"))?;
+            conn.execute_batch(&format!(
+                "ALTER TABLE presenza ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
+            ))?;
+            if *name == "ordine" {
+                // l'ordine di prima: per id
+                conn.execute_batch("UPDATE presenza SET ordine = id")?;
+            }
         }
     }
-    Ok(())
+    let cols = columns()?;
+    let loose = cols.iter().any(|(name, not_null, default)| {
+        let int = INT_COLUMNS.iter().any(|c| c.eq_ignore_ascii_case(name));
+        (int || name.eq_ignore_ascii_case("lastupdate")) && !(*not_null && *default)
+            || name.eq_ignore_ascii_case("name") && !*not_null
+    });
+    if !loose {
+        return Ok(());
+    }
+    if let Some(backup) = backup {
+        tracing::info!("database: copia di sicurezza in {}", backup.display());
+        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().into_owned()])?;
+    }
+    tracing::info!("database: ricostruisco la tabella presenza (NOT NULL e default)");
+    let ints = INT_COLUMNS.join(", ");
+    let values = INT_COLUMNS
+        .iter()
+        .map(|c| format!("COALESCE({c}, 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(&format!(
+        "CREATE TABLE presenza_nuova ({PRESENZA_COLUMNS});
+         INSERT INTO presenza_nuova (id, name, {ints}, lastupdate)
+           SELECT id, COALESCE(name, 'Persona ' || id), {values}, COALESCE(lastupdate, datetime())
+           FROM presenza;
+         DROP TABLE presenza;
+         ALTER TABLE presenza_nuova RENAME TO presenza;"
+    ))?;
+    tx.commit()
 }
 
-/// Tutte le persone, in ordine di id. I NULL (possibili nelle righe di `app.py`) valgono 0.
+/// Tutte le persone, nell'ordine scelto nella pagina dei valori fissi. I NULL (possibili
+/// nelle righe di `app.py`) valgono 0.
 pub fn load(conn: &Connection) -> rusqlite::Result<Vec<Person>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, COALESCE(pranzo, 0), COALESCE(cena, 0), COALESCE(dormire, 0),
                 COALESCE(macchina, 0), COALESCE(patente, 0), COALESCE(pranzoDefault, 0),
                 COALESCE(cenaDefault, 0), COALESCE(dormireDefault, 0), COALESCE(macchinaDefault, 0)
-         FROM presenza ORDER BY id",
+         FROM presenza ORDER BY ordine, id",
     )?;
     stmt.query_map([], |r| {
         Ok(Person {
@@ -218,6 +293,150 @@ pub fn toggle_patente(conn: &Connection, id: i64) -> rusqlite::Result<Option<boo
         |r| Ok(r.get::<_, i64>(0)? == 1),
     )
     .optional()
+}
+
+/// Mette il bit `day` (0 = oggi) di `kind` della persona `id` a `on`. `false` se la persona
+/// non esiste.
+pub fn set(conn: &Connection, kind: Kind, day: u32, id: i64, on: bool) -> rusqlite::Result<bool> {
+    debug_assert!(day < DAYS);
+    let col = kind.column();
+    let bit = 1i64 << day;
+    let n = conn.execute(
+        &format!(
+            "UPDATE presenza SET {col} = CASE WHEN ?3 THEN COALESCE({col}, 0) | ?1
+                                              ELSE COALESCE({col}, 0) & ~?1 END
+             WHERE id = ?2"
+        ),
+        params![bit, id, on],
+    )?;
+    Ok(n == 1)
+}
+
+/// Esito di un cambio a una persona.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Done,
+    NotFound,
+    /// C'è già una persona con quel nome.
+    NameTaken,
+}
+
+fn name_taken(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == ErrorCode::ConstraintViolation)
+}
+
+/// Aggiunge una persona in fondo, con la patente e senza valori fissi.
+pub fn add_person(conn: &Connection, name: &str) -> rusqlite::Result<Change> {
+    match conn.execute(
+        "INSERT INTO presenza (name, patente, ordine)
+         VALUES (?1, 1, (SELECT COALESCE(MAX(ordine), 0) + 1 FROM presenza))",
+        [name],
+    ) {
+        Ok(_) => Ok(Change::Done),
+        Err(e) if name_taken(&e) => Ok(Change::NameTaken),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn rename_person(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<Change> {
+    match conn.execute(
+        "UPDATE presenza SET name = ?1 WHERE id = ?2",
+        params![name, id],
+    ) {
+        Ok(0) => Ok(Change::NotFound),
+        Ok(_) => Ok(Change::Done),
+        Err(e) if name_taken(&e) => Ok(Change::NameTaken),
+        Err(e) => Err(e),
+    }
+}
+
+/// Toglie una persona (e i suoi collegamenti a Telegram). `false` se non esiste.
+pub fn delete_person(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM telegram WHERE persona = ?", [id])?;
+    let n = tx.execute("DELETE FROM presenza WHERE id = ?", [id])?;
+    tx.commit()?;
+    Ok(n == 1)
+}
+
+/// Sposta una persona di un posto, su (`up`) o giù. `false` se non esiste.
+pub fn move_person(conn: &Connection, id: i64, up: bool) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let mut ids: Vec<i64> = tx
+        .prepare("SELECT id FROM presenza ORDER BY ordine, id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let Some(i) = ids.iter().position(|x| *x == id) else {
+        return Ok(false);
+    };
+    let j = if up { i.checked_sub(1) } else { Some(i + 1) };
+    if let Some(j) = j.filter(|j| *j < ids.len()) {
+        ids.swap(i, j);
+    }
+    for (pos, id) in ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE presenza SET ordine = ?1 WHERE id = ?2",
+            params![pos as i64 + 1, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Un account Telegram collegato a una persona.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TelegramLink {
+    /// L'id dell'account Telegram.
+    pub utente: i64,
+    /// L'id della persona.
+    pub persona: i64,
+    /// Il nome dell'account su Telegram, per riconoscerlo.
+    pub nome: String,
+}
+
+pub fn telegram_links(conn: &Connection) -> rusqlite::Result<Vec<TelegramLink>> {
+    conn.prepare(
+        "SELECT t.utente, t.persona, t.nome FROM telegram t JOIN presenza p ON p.id = t.persona
+         ORDER BY p.ordine, p.id, t.nome",
+    )?
+    .query_map([], |r| {
+        Ok(TelegramLink {
+            utente: r.get(0)?,
+            persona: r.get(1)?,
+            nome: r.get(2)?,
+        })
+    })?
+    .collect()
+}
+
+/// La persona collegata all'account Telegram `utente`, se c'è.
+pub fn telegram_person(conn: &Connection, utente: i64) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT p.id FROM telegram t JOIN presenza p ON p.id = t.persona WHERE t.utente = ?",
+        [utente],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Collega l'account Telegram `utente` (di nome `nome`) alla persona `persona`, al posto di
+/// un collegamento precedente. `false` se la persona non esiste.
+pub fn link_telegram(
+    conn: &Connection,
+    utente: i64,
+    persona: i64,
+    nome: &str,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "INSERT INTO telegram (utente, persona, nome) SELECT ?1, id, ?3 FROM presenza WHERE id = ?2
+         ON CONFLICT (utente) DO UPDATE SET persona = excluded.persona, nome = excluded.nome",
+        params![utente, persona, nome],
+    )?;
+    Ok(n == 1)
+}
+
+pub fn unlink_telegram(conn: &Connection, utente: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM telegram WHERE utente = ?", [utente])? == 1)
 }
 
 /// Fa scorrere i bit fino a `today`, una volta per ogni giorno passato dall'ultima
@@ -333,12 +552,116 @@ mod tests {
                VALUES ('Marco', 5, 96, 127, 127, datetime());",
         )
         .unwrap();
-        ensure_schema(&conn).unwrap();
-        ensure_schema(&conn).unwrap(); // una seconda volta non fa niente
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("copia.db");
+        ensure_schema(&conn, Some(&backup)).unwrap();
+        // la copia è il database di prima
+        let old = Connection::open(&backup).unwrap();
+        let ordine: i64 = old
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('presenza') WHERE name = 'ordine'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ordine, 1); // le colonne mancanti sono aggiunte prima della copia
+        std::fs::remove_file(&backup).unwrap();
+        ensure_schema(&conn, Some(&backup)).unwrap(); // una seconda volta non fa niente
+        assert!(!backup.exists());
         let p = person(&conn, "Marco");
         assert_eq!((p.pranzo, p.cena, p.macchina, p.patente), (5, 0, 0, false));
         assert!(toggle(&conn, Kind::Cena, 2, p.id).unwrap());
         assert_eq!(person(&conn, "Marco").cena, 4);
+        // un INSERT a mano, solo con il nome, ora funziona
+        conn.execute("INSERT INTO presenza (name) VALUES ('Maria')", [])
+            .unwrap();
+        assert_eq!(person(&conn, "Maria").pranzo, 0);
+        assert_eq!(person(&conn, "Marco").id, p.id);
+    }
+
+    /// Il database di CreateTables.sql è già giusto: niente copia.
+    #[test]
+    fn ensure_schema_leaves_a_good_database_alone() {
+        let conn = fresh();
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("copia.db");
+        ensure_schema(&conn, Some(&backup)).unwrap();
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn set_one_bit() {
+        let conn = fresh();
+        let id = person(&conn, "Lucia").id;
+        assert!(set(&conn, Kind::Cena, 0, id, true).unwrap());
+        assert!(set(&conn, Kind::Cena, 0, id, true).unwrap());
+        assert!(set(&conn, Kind::Cena, 3, id, true).unwrap());
+        assert_eq!(person(&conn, "Lucia").cena, 0b1001);
+        assert!(set(&conn, Kind::Cena, 0, id, false).unwrap());
+        assert_eq!(person(&conn, "Lucia").cena, 0b1000);
+        assert!(!set(&conn, Kind::Cena, 0, 999, true).unwrap());
+    }
+
+    fn names(conn: &Connection) -> Vec<String> {
+        load(conn).unwrap().into_iter().map(|p| p.name).collect()
+    }
+
+    #[test]
+    fn people() {
+        let conn = fresh();
+        assert_eq!(add_person(&conn, "Nonna").unwrap(), Change::Done);
+        assert_eq!(add_person(&conn, "Nonna").unwrap(), Change::NameTaken);
+        let nonna = person(&conn, "Nonna");
+        assert!(nonna.patente);
+        assert_eq!(names(&conn).last().unwrap(), "Nonna");
+
+        assert!(move_person(&conn, nonna.id, true).unwrap());
+        assert_eq!(names(&conn)[7..], ["Nonna", "Sofia"]);
+        let marco = person(&conn, "Marco").id;
+        assert!(move_person(&conn, marco, true).unwrap()); // già primo
+        assert!(move_person(&conn, marco, false).unwrap());
+        assert_eq!(names(&conn)[..2], ["Simona", "Marco"]);
+        assert!(!move_person(&conn, 999, true).unwrap());
+
+        assert_eq!(
+            rename_person(&conn, nonna.id, "Nonna Lina").unwrap(),
+            Change::Done
+        );
+        assert_eq!(
+            rename_person(&conn, nonna.id, "Marco").unwrap(),
+            Change::NameTaken
+        );
+        assert_eq!(rename_person(&conn, 999, "X").unwrap(), Change::NotFound);
+
+        assert!(link_telegram(&conn, 42, nonna.id, "Lina").unwrap());
+        assert!(delete_person(&conn, nonna.id).unwrap());
+        assert!(!delete_person(&conn, nonna.id).unwrap());
+        assert!(!names(&conn).contains(&"Nonna Lina".to_string()));
+        assert_eq!(telegram_person(&conn, 42).unwrap(), None);
+    }
+
+    #[test]
+    fn telegram() {
+        let conn = fresh();
+        let marco = person(&conn, "Marco").id;
+        let lucia = person(&conn, "Lucia").id;
+        assert_eq!(telegram_person(&conn, 7).unwrap(), None);
+        assert!(link_telegram(&conn, 7, lucia, "Marco F").unwrap());
+        assert!(link_telegram(&conn, 7, marco, "Marco F").unwrap()); // si era sbagliato
+        assert!(link_telegram(&conn, 8, lucia, "Lu").unwrap());
+        assert!(!link_telegram(&conn, 9, 999, "X").unwrap());
+        assert_eq!(telegram_person(&conn, 7).unwrap(), Some(marco));
+        let links = telegram_links(&conn).unwrap();
+        assert_eq!(
+            links
+                .iter()
+                .map(|l| (l.utente, l.persona))
+                .collect::<Vec<_>>(),
+            [(7, marco), (8, lucia)]
+        );
+        assert!(unlink_telegram(&conn, 7).unwrap());
+        assert!(!unlink_telegram(&conn, 7).unwrap());
+        assert_eq!(telegram_person(&conn, 7).unwrap(), None);
     }
 
     #[test]
