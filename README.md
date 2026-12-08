@@ -95,6 +95,13 @@ Prima fa una copia: `database.db.prima-schema-AAAAMMGG-HHMMSS`, accanto al datab
 
 Le persone si aggiungono, si rinominano, si spostano e si tolgono dalla pagina ⚙ Fissi.
 
+La macchina è una: un giorno la può prenotare una persona sola. Se è già di un altro, il suo
+bottone M quel giorno è spento ("Macchina di Lucia") e il server rifiuta la prenotazione
+(409): prima chi l'ha prenotata deve toglierla. Lo stesso per la macchina fissa di un giorno
+della settimana. Se due l'avessero fissa lo stesso giorno (un database di prima), il giorno
+nuovo va al primo nell'ordine. Chi perde la patente perde anche le sue prenotazioni della
+macchina, che altrimenti terrebbero la macchina occupata senza vedersi.
+
 I valori fissi (`pranzoDefault`, `cenaDefault`, `dormireDefault`, `macchinaDefault`) e la
 patente si cambiano dalla pagina `/configurazione`. Un cambio vale solo per i giorni nuovi,
 quelli che entrano in tabella ogni mattina alle 10: i sette giorni già in tabella restano come

@@ -92,6 +92,11 @@ function el(tag, props, children) {
   return e;
 }
 
+// Chi ha la macchina il giorno `i` (0 = oggi), o null.
+function carOwner(i) {
+  return people.find(q => (q.macchina & (1 << i)) !== 0) || null;
+}
+
 function summary(now) {
   const line = (kind, label, all) => {
     const here = people.filter(p => p[kind] & 1).map(p => p.name);
@@ -130,13 +135,16 @@ function render() {
       const tr = el("tr");
       if (row === 0) tr.append(el("td", { className: "nome", rowSpan: kinds.length, textContent: p.name }));
       for (let i = 0; i < 7; i++) {
-        const on = (p[kind] & (1 << i)) !== 0;
+                const on = (p[kind] & (1 << i)) !== 0;
+        // la macchina è una: se quel giorno è di un altro, prima deve toglierla lui
+        const owner = kind === "macchina" ? carOwner(i) : null;
+        const taken = owner !== null && owner.id !== p.id;
         const b = el("button", {
           id: kind + "-" + i + "-" + p.id,
           className: on ? "si" : "no",
           textContent: letter,
-          disabled: i === 0 && closedToday(kind, now),
-          title: p.name + ": " + kind + (on ? " sì" : " no"),
+          disabled: taken || (i === 0 && closedToday(kind, now)),
+          title: taken ? "Macchina di " + owner.name : p.name + ": " + kind + (on ? " sì" : " no"),
         });
         b.addEventListener("click", () => toggle(b));
         tr.append(el("td", {}, [b]));

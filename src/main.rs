@@ -138,18 +138,13 @@ async fn toggle_button(st: &AppState, value: Option<&str>) -> Result<Vec<Person>
     let value = value.ok_or_else(|| bad("manca 'value'"))?;
     let (kind, day, id) =
         parse_button(value).ok_or_else(|| bad(format!("bottone '{value}' non valido")))?;
-    let (found, people) = st
+    let (toggled, people) = st
         .with_db(move |c| {
-            let found = db::toggle(c, kind, day, id)?;
-            Ok((found, db::load(c)?))
+            let toggled = db::toggle(c, kind, day, id)?;
+            Ok((toggled, db::load(c)?))
         })
         .await?;
-    if !found {
-        return Err(AppError(
-            StatusCode::NOT_FOUND,
-            format!("nessuna persona con id {id}"),
-        ));
-    }
+    toggled_ok(toggled, id)?;
     if let Some(p) = people.iter().find(|p| p.id == id) {
         let now = if p.bits(kind) & (1 << day) != 0 {
             "sì"
@@ -223,6 +218,19 @@ fn person_id(req: &Value) -> Result<i64, AppError> {
     req["id"].as_i64().ok_or_else(|| bad("manca 'id'"))
 }
 
+/// Il valore nuovo di un'inversione, o l'errore: 404 se la persona non c'è, 409 se la
+/// macchina è già di un altro.
+fn toggled_ok(t: db::Toggled<bool>, id: i64) -> Result<bool, AppError> {
+    match t {
+        db::Toggled::Done(on) => Ok(on),
+        db::Toggled::NotFound => Err(not_found(id)),
+        db::Toggled::CarTaken(other) => Err(AppError(
+            StatusCode::CONFLICT,
+            format!("la macchina è già prenotata da {other}: prima deve toglierla"),
+        )),
+    }
+}
+
 fn not_found(id: i64) -> AppError {
     AppError(
         StatusCode::NOT_FOUND,
@@ -252,7 +260,7 @@ async fn toggle_default(
             Ok((on, db::load(c)?))
         })
         .await?;
-    let on = on.ok_or_else(|| not_found(id))?;
+    let on = toggled_ok(on, id)?;
     if let Some(p) = people.iter().find(|p| p.id == id) {
         const NAMES: [&str; 7] = [
             "lunedì",
@@ -956,6 +964,26 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn one_car() {
+        let (_dir, app) = setup();
+        let (status, _, _) = call(&app, "POST", "/toggle", r#"{"value":"macchina-1-3"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = call(&app, "POST", "/toggle", r#"{"value":"macchina-1-5"}"#).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("già prenotata da Lucia"), "{body}");
+        let fixed = r#"{"id":3,"kind":"macchina","weekday":4}"#;
+        assert_eq!(
+            call(&app, "POST", "/default", fixed).await.0,
+            StatusCode::OK
+        );
+        let other = r#"{"id":5,"kind":"macchina","weekday":4}"#;
+        assert_eq!(
+            call(&app, "POST", "/default", other).await.0,
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]

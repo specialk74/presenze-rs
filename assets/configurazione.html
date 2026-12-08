@@ -122,11 +122,16 @@ function render() {
         tr.append(el("td", { className: "nome", rowSpan: kinds.length }, [p.name, patente]));
       }
       for (let w = 0; w < 7; w++) {
-        const on = (p[kind + "Default"] & (1 << w)) !== 0;
+                const on = (p[kind + "Default"] & (1 << w)) !== 0;
+        // la macchina fissa di un giorno della settimana è di uno solo
+        const owner = kind === "macchina"
+          ? people.find(q => q.id !== p.id && (q.macchinaDefault & (1 << w)) !== 0)
+          : null;
         const b = el("button", {
           className: on ? "si" : "no",
           textContent: letter,
-          title: p.name + ": " + kind + " il " + WEEKDAYS[w] + (on ? " sì" : " no"),
+          disabled: !!owner,
+          title: owner ? "Macchina fissa di " + owner.name : p.name + ": " + kind + " il " + WEEKDAYS[w] + (on ? " sì" : " no"),
         });
         b.addEventListener("click", () => send(b, "/default", { id: p.id, kind: kind, weekday: w }));
         tr.append(el("td", {}, [b]));

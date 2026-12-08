@@ -252,46 +252,98 @@ pub fn load(conn: &Connection) -> rusqlite::Result<Vec<Person>> {
     .collect()
 }
 
-/// Inverte il bit `day` (0 = oggi) di `kind` per la persona `id`, in un solo UPDATE
-/// (SQLite non ha lo XOR: `(x | b) - (x & b)`). `false` se la persona non esiste.
-pub fn toggle(conn: &Connection, kind: Kind, day: u32, id: i64) -> rusqlite::Result<bool> {
-    debug_assert!(day < DAYS);
-    let col = kind.column();
-    let n = conn.execute(
+/// Esito di un'inversione.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Toggled<T> {
+    Done(T),
+    NotFound,
+    /// La macchina, quel giorno, è già di quest'altra persona: prima deve toglierla lei.
+    CarTaken(String),
+}
+
+/// Chi, tranne la persona `id`, ha il bit `bit` nella colonna `col` (la macchina è una).
+fn car_holder(conn: &Connection, col: &str, bit: i64, id: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        &format!(
+            "SELECT name FROM presenza WHERE id != ?2 AND COALESCE({col}, 0) & ?1 != 0
+             ORDER BY ordine, id LIMIT 1"
+        ),
+        params![bit, id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Inverte `bit` nella colonna `col` della persona `id`, in un solo UPDATE (SQLite non ha
+/// lo XOR: `(x | b) - (x & b)`), e restituisce il nuovo valore. Per la macchina non mette il
+/// bit se un altro ce l'ha già.
+fn flip(
+    conn: &Connection,
+    col: &str,
+    car: bool,
+    bit: i64,
+    id: i64,
+) -> rusqlite::Result<Toggled<bool>> {
+    let tx = conn.unchecked_transaction()?;
+    let now: Option<i64> = tx
+        .query_row(
+            &format!("SELECT COALESCE({col}, 0) FROM presenza WHERE id = ?"),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(now) = now else {
+        return Ok(Toggled::NotFound);
+    };
+    if car
+        && now & bit == 0
+        && let Some(other) = car_holder(&tx, col, bit, id)?
+    {
+        return Ok(Toggled::CarTaken(other));
+    }
+    tx.execute(
         &format!("UPDATE presenza SET {col} = (COALESCE({col}, 0) | ?1) - (COALESCE({col}, 0) & ?1) WHERE id = ?2"),
-        params![1i64 << day, id],
+        params![bit, id],
     )?;
-    Ok(n == 1)
+    tx.commit()?;
+    Ok(Toggled::Done(now & bit == 0))
+}
+
+/// Inverte il bit `day` (0 = oggi) di `kind` per la persona `id`; restituisce il nuovo valore.
+/// La macchina è una: se quel giorno è già di un altro, niente ([`Toggled::CarTaken`]).
+pub fn toggle(conn: &Connection, kind: Kind, day: u32, id: i64) -> rusqlite::Result<Toggled<bool>> {
+    debug_assert!(day < DAYS);
+    flip(conn, kind.column(), kind == Kind::Macchina, 1 << day, id)
 }
 
 /// Inverte il default di `kind` per il giorno della settimana `weekday` (0 = lunedì) della
-/// persona `id`. Vale solo per i giorni nuovi, quelli che entrano in tabella ogni mattina
-/// ([`daily_update`]): i giorni già in tabella restano come sono. `None` se la persona non
-/// esiste, altrimenti il nuovo valore.
+/// persona `id`; restituisce il nuovo valore. Vale solo per i giorni nuovi, quelli che
+/// entrano in tabella ogni mattina ([`daily_update`]): i giorni già in tabella restano come
+/// sono. Anche la macchina fissa di un giorno della settimana è di uno solo.
 pub fn toggle_default(
     conn: &Connection,
     kind: Kind,
     weekday: u32,
     id: i64,
-) -> rusqlite::Result<Option<bool>> {
+) -> rusqlite::Result<Toggled<bool>> {
     debug_assert!(weekday < DAYS);
-    let col = kind.default_column();
-    let bit = 1i64 << weekday;
-    conn.query_row(
-        &format!(
-            "UPDATE presenza SET {col} = (COALESCE({col}, 0) | ?1) - (COALESCE({col}, 0) & ?1)
-             WHERE id = ?2 RETURNING {col}"
-        ),
-        params![bit, id],
-        |r| Ok(r.get::<_, i64>(0)? & bit != 0),
+    flip(
+        conn,
+        kind.default_column(),
+        kind == Kind::Macchina,
+        1 << weekday,
+        id,
     )
-    .optional()
 }
 
 /// Inverte la patente (righe della macchina) della persona `id`. `None` se non esiste.
+/// Senza patente perde anche le prenotazioni della macchina (non le vedrebbe più, e
+/// terrebbero la macchina occupata per gli altri).
 pub fn toggle_patente(conn: &Connection, id: i64) -> rusqlite::Result<Option<bool>> {
     conn.query_row(
-        "UPDATE presenza SET patente = CASE WHEN COALESCE(patente, 0) = 1 THEN 0 ELSE 1 END
+        "UPDATE presenza SET patente = CASE WHEN COALESCE(patente, 0) = 1 THEN 0 ELSE 1 END,
+                macchina = CASE WHEN COALESCE(patente, 0) = 1 THEN 0 ELSE macchina END,
+                macchinaDefault = CASE WHEN COALESCE(patente, 0) = 1 THEN 0 ELSE macchinaDefault END
          WHERE id = ? RETURNING patente",
         [id],
         |r| Ok(r.get::<_, i64>(0)? == 1),
@@ -497,6 +549,9 @@ pub fn daily_update(conn: &mut Connection, today: NaiveDate) -> rusqlite::Result
     let shifts = days.min(DAYS as i64) as u32;
     if shifts > 0 {
         let people = load(&tx)?;
+        // la macchina del giorno nuovo (uno per scorrimento) è già di qualcuno? Se due la
+        // avessero fissa lo stesso giorno, la prende il primo nell'ordine
+        let mut car_given = [false; DAYS as usize];
         for p in &people {
             let (mut pranzo, mut cena, mut dormire, mut macchina) =
                 (p.pranzo, p.cena, p.dormire, p.macchina);
@@ -517,7 +572,13 @@ pub fn daily_update(conn: &mut Connection, today: NaiveDate) -> rusqlite::Result
                 pranzo = shift(pranzo, p.pranzo_default);
                 cena = shift(cena, p.cena_default);
                 dormire = shift(dormire, p.dormire_default);
-                macchina = shift(macchina, p.macchina_default);
+                let car = shift(macchina, p.macchina_default);
+                macchina = if car & (1 << (DAYS - 1)) != 0 && car_given[k as usize] {
+                    car & !(1 << (DAYS - 1))
+                } else {
+                    car_given[k as usize] |= car & (1 << (DAYS - 1)) != 0;
+                    car
+                };
             }
             tx.execute(
                 "UPDATE presenza SET pranzo = ?, cena = ?, dormire = ?, macchina = ? WHERE id = ?",
@@ -601,7 +662,10 @@ mod tests {
         assert!(!backup.exists());
         let p = person(&conn, "Marco");
         assert_eq!((p.pranzo, p.cena, p.macchina, p.patente), (5, 0, 0, false));
-        assert!(toggle(&conn, Kind::Cena, 2, p.id).unwrap());
+        assert_eq!(
+            toggle(&conn, Kind::Cena, 2, p.id).unwrap(),
+            Toggled::Done(true)
+        );
         assert_eq!(person(&conn, "Marco").cena, 4);
         // un INSERT a mano, solo con il nome, ora funziona
         conn.execute("INSERT INTO presenza (name) VALUES ('Maria')", [])
@@ -711,14 +775,94 @@ mod tests {
     fn toggle_flips_one_bit() {
         let conn = fresh();
         let id = person(&conn, "Lucia").id;
-        assert!(toggle(&conn, Kind::Pranzo, 0, id).unwrap());
-        assert!(toggle(&conn, Kind::Pranzo, 6, id).unwrap());
+        assert_eq!(
+            toggle(&conn, Kind::Pranzo, 0, id).unwrap(),
+            Toggled::Done(true)
+        );
+        assert_eq!(
+            toggle(&conn, Kind::Pranzo, 6, id).unwrap(),
+            Toggled::Done(true)
+        );
         assert_eq!(person(&conn, "Lucia").pranzo, 0b100_0001);
-        assert!(toggle(&conn, Kind::Pranzo, 0, id).unwrap());
+        assert_eq!(
+            toggle(&conn, Kind::Pranzo, 0, id).unwrap(),
+            Toggled::Done(false)
+        );
         assert_eq!(person(&conn, "Lucia").pranzo, 0b100_0000);
-        assert!(toggle(&conn, Kind::Macchina, 3, id).unwrap());
+        assert_eq!(
+            toggle(&conn, Kind::Macchina, 3, id).unwrap(),
+            Toggled::Done(true)
+        );
         assert_eq!(person(&conn, "Lucia").macchina, 0b000_1000);
-        assert!(!toggle(&conn, Kind::Pranzo, 0, 999).unwrap());
+        assert_eq!(
+            toggle(&conn, Kind::Pranzo, 0, 999).unwrap(),
+            Toggled::NotFound
+        );
+    }
+
+    /// La macchina è una: chi la vuole aspetta che l'altro la tolga.
+    #[test]
+    fn one_car() {
+        let mut conn = fresh();
+        let (lucia, paolo) = (person(&conn, "Lucia").id, person(&conn, "Paolo").id);
+        assert_eq!(
+            toggle(&conn, Kind::Macchina, 2, lucia).unwrap(),
+            Toggled::Done(true)
+        );
+        assert_eq!(
+            toggle(&conn, Kind::Macchina, 2, paolo).unwrap(),
+            Toggled::CarTaken("Lucia".into())
+        );
+        assert_eq!(person(&conn, "Paolo").macchina, 0);
+        // un altro giorno sì; e Lucia può sempre toglierla
+        assert_eq!(
+            toggle(&conn, Kind::Macchina, 3, paolo).unwrap(),
+            Toggled::Done(true)
+        );
+        assert_eq!(
+            toggle(&conn, Kind::Macchina, 2, lucia).unwrap(),
+            Toggled::Done(false)
+        );
+        assert_eq!(
+            toggle(&conn, Kind::Macchina, 2, paolo).unwrap(),
+            Toggled::Done(true)
+        );
+        // pranzo, cena e dormire non c'entrano
+        assert_eq!(
+            toggle(&conn, Kind::Cena, 2, lucia).unwrap(),
+            Toggled::Done(true)
+        );
+        assert_eq!(
+            toggle(&conn, Kind::Cena, 2, paolo).unwrap(),
+            Toggled::Done(true)
+        );
+
+        // macchina fissa: il sabato (5) di Lucia
+        assert_eq!(
+            toggle_default(&conn, Kind::Macchina, 5, lucia).unwrap(),
+            Toggled::Done(true)
+        );
+        assert_eq!(
+            toggle_default(&conn, Kind::Macchina, 5, paolo).unwrap(),
+            Toggled::CarTaken("Lucia".into())
+        );
+        // se due l'avessero fissa (un database vecchio), il giorno nuovo va al primo
+        conn.execute(
+            "UPDATE presenza SET macchina = 0, macchinaDefault = 127",
+            [],
+        )
+        .unwrap();
+        daily_update(&mut conn, date("2026-12-01")).unwrap();
+        daily_update(&mut conn, date("2026-12-04")).unwrap();
+        let cars: Vec<i64> = load(&conn).unwrap().iter().map(|p| p.macchina).collect();
+        assert_eq!(cars[0], 0b111_0000);
+        assert!(cars[1..].iter().all(|c| *c == 0));
+
+        // senza patente si perdono le prenotazioni della macchina
+        let marco = person(&conn, "Marco").id;
+        assert_eq!(toggle_patente(&conn, marco).unwrap(), Some(false));
+        let m = person(&conn, "Marco");
+        assert_eq!((m.macchina, m.macchina_default), (0, 0));
     }
 
     #[test]
@@ -766,7 +910,7 @@ mod tests {
         // via il dormire della domenica (6): i giorni in tabella restano tutti sì
         assert_eq!(
             toggle_default(&conn, Kind::Dormire, 6, id).unwrap(),
-            Some(false)
+            Toggled::Done(false)
         );
         let m = person(&conn, "Marco");
         assert_eq!((m.dormire_default, m.dormire), (63, 127));
@@ -779,13 +923,16 @@ mod tests {
         // macchina fissa il sabato: arriva con il primo sabato nuovo
         assert_eq!(
             toggle_default(&conn, Kind::Macchina, 5, id).unwrap(),
-            Some(true)
+            Toggled::Done(true)
         );
         assert_eq!(person(&conn, "Marco").macchina, 0);
         // lunedì 14/12 → domenica 20/12: il giorno nuovo è sabato 26/12
         daily_update(&mut conn, date("2026-12-20")).unwrap();
         assert_eq!(person(&conn, "Marco").macchina, 1 << 6);
-        assert_eq!(toggle_default(&conn, Kind::Pranzo, 0, 999).unwrap(), None);
+        assert_eq!(
+            toggle_default(&conn, Kind::Pranzo, 0, 999).unwrap(),
+            Toggled::NotFound
+        );
     }
 
     #[test]
