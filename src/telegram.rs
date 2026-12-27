@@ -427,7 +427,7 @@ impl Telegram {
     }
 
     /// Legge i tocchi sui pulsanti, per sempre (`getUpdates`, in attesa fino a 50 secondi).
-    pub async fn run_bot(self, db_path: PathBuf) {
+    pub async fn run_bot(self, db_path: PathBuf, daily_update: bool) {
         let mut offset = 0i64;
         let mut failing = false;
         loop {
@@ -451,6 +451,9 @@ impl Telegram {
                             offset = offset.max(id + 1);
                         }
                         let now = Local::now().naive_local();
+                        if daily_update && !self.roll_days(&db_path, update, now).await {
+                            continue;
+                        }
                         if let Err(e) = self.handle(&db_path, update, now).await {
                             tracing::warn!("Telegram, pulsante: {e:#}");
                         }
@@ -466,6 +469,19 @@ impl Telegram {
                 }
             }
         }
+    }
+
+    /// Fa scorrere i giorni, se serve, prima di gestire `update`. Se non riesce, `false`: il
+    /// tocco va saltato (finirebbe sul giorno sbagliato) e chi ha premuto è avvisato.
+    async fn roll_days(&self, db_path: &Path, update: &Value, now: NaiveDateTime) -> bool {
+        let Err(e) = with_db(db_path, move |c| db::daily_update(c, day_of(now))).await else {
+            return true;
+        };
+        tracing::error!("aggiornamento giornaliero: {e:#}");
+        if let Some(cb_id) = update["callback_query"]["id"].as_str() {
+            self.answer(cb_id, "Non salvato: riprova fra poco").await;
+        }
+        false
     }
 
     /// Un aggiornamento di `getUpdates`, arrivato all'ora `now`.
@@ -883,6 +899,28 @@ mod tests {
                 "data": data,
             }
         })
+    }
+
+    #[tokio::test]
+    async fn a_failed_roll_asks_to_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("database.db");
+        let conn = db::open(&db_path).unwrap();
+        conn.execute_batch(db::CREATE_TABLES).unwrap();
+        let (api, calls) = fake_telegram().await;
+        let tg = Telegram::new("T".into(), "-100".into(), "L".into(), dir.path(), api).unwrap();
+        let now = NaiveDateTime::parse_from_str("2026-12-07 20:45", "%Y-%m-%d %H:%M").unwrap();
+        let update = press(7, "Marco", 50, "a:dormire:20261207:1");
+
+        assert!(tg.roll_days(&db_path, &update, now).await);
+        assert!(calls.lock().unwrap().is_empty());
+
+        conn.execute_batch("DROP TABLE daily_update").unwrap();
+        assert!(!tg.roll_days(&db_path, &update, now).await);
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].0, "answerCallbackQuery");
+        assert_eq!(c[0].1["text"], "Non salvato: riprova fra poco");
     }
 
     #[tokio::test]

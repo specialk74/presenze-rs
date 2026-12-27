@@ -10,7 +10,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::Serialize;
 
 /// Schema completo (cancella e ricrea le tabelle): solo per `--init-db`.
@@ -274,6 +276,13 @@ fn car_holder(conn: &Connection, col: &str, bit: i64, id: i64) -> rusqlite::Resu
     .optional()
 }
 
+/// Transazione che prende subito il lock di scrittura (`BEGIN IMMEDIATE`): chi legge e poi
+/// scrive non resta in attesa tra le due operazioni e non va in `database is locked` contro
+/// un altro scrittore (il `busy_timeout` aspetta che l'altra transazione finisca).
+fn immediate(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+}
+
 /// Inverte `bit` nella colonna `col` della persona `id`, in un solo UPDATE (SQLite non ha
 /// lo XOR: `(x | b) - (x & b)`), e restituisce il nuovo valore. Per la macchina non mette il
 /// bit se un altro ce l'ha già.
@@ -284,7 +293,7 @@ fn flip(
     bit: i64,
     id: i64,
 ) -> rusqlite::Result<Toggled<bool>> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = immediate(conn)?;
     let now: Option<i64> = tx
         .query_row(
             &format!("SELECT COALESCE({col}, 0) FROM presenza WHERE id = ?"),
@@ -408,7 +417,7 @@ pub fn rename_person(conn: &Connection, id: i64, name: &str) -> rusqlite::Result
 
 /// Toglie una persona (e i suoi collegamenti a Telegram). `false` se non esiste.
 pub fn delete_person(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = immediate(conn)?;
     tx.execute("DELETE FROM telegram WHERE persona = ?", [id])?;
     let n = tx.execute("DELETE FROM presenza WHERE id = ?", [id])?;
     tx.commit()?;
@@ -417,7 +426,7 @@ pub fn delete_person(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
 
 /// Sposta una persona di un posto, su (`up`) o giù. `false` se non esiste.
 pub fn move_person(conn: &Connection, id: i64, up: bool) -> rusqlite::Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = immediate(conn)?;
     let mut ids: Vec<i64> = tx
         .prepare("SELECT id FROM presenza ORDER BY ordine, id")?
         .query_map([], |r| r.get(0))?
@@ -522,6 +531,16 @@ pub fn set_reminder_time(conn: &Connection, kind: Kind, at: NaiveTime) -> rusqli
     Ok(())
 }
 
+/// L'ultimo giorno per cui i bit sono già stati fatti scorrere, se c'è.
+fn last_update(conn: &Connection) -> rusqlite::Result<Option<NaiveDate>> {
+    let day: Option<String> = conn
+        .query_row("SELECT day FROM daily_update WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(day.and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()))
+}
+
 /// Fa scorrere i bit fino a `today`, una volta per ogni giorno passato dall'ultima
 /// volta (anche se il Pi è rimasto spento), come faceva `update.py` (a mezzanotte):
 /// il giorno nuovo (bit 6) prende il default del suo giorno della settimana. Anche
@@ -531,16 +550,13 @@ pub fn set_reminder_time(conn: &Connection, kind: Kind, at: NaiveTime) -> rusqli
 /// La prima volta (tabella `daily_update` vuota) segna solo `today`: lo scorrimento
 /// di oggi l'ha già fatto `update.py`. Restituisce i giorni fatti scorrere.
 pub fn daily_update(conn: &mut Connection, today: NaiveDate) -> rusqlite::Result<u32> {
-    let tx = conn.transaction()?;
-    let last: Option<String> = tx
-        .query_row("SELECT day FROM daily_update WHERE id = 1", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    let last = last
-        .as_deref()
-        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
-    let days = match last {
+    // quasi sempre è già fatto: basta una lettura, senza aspettare chi sta scrivendo
+    if last_update(conn)?.is_some_and(|last| last >= today) {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // si rilegge con il lock: intanto un'altra richiesta può averlo già fatto
+    let days = match last_update(&tx)? {
         None => 0,
         Some(last) if last >= today => return Ok(0),
         Some(last) => (today - last).num_days(),
@@ -863,6 +879,59 @@ mod tests {
         assert_eq!(toggle_patente(&conn, marco).unwrap(), Some(false));
         let m = person(&conn, "Marco");
         assert_eq!((m.macchina, m.macchina_default), (0, 0));
+    }
+
+    /// Due prenotazioni della macchina quasi insieme: la seconda aspetta la prima e
+    /// risponde che è già presa, invece di fallire con "database is locked".
+    #[test]
+    fn concurrent_car_booking_waits_for_the_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database.db");
+        let conn = open(&path).unwrap();
+        conn.execute_batch(CREATE_TABLES).unwrap();
+        let (lucia, paolo) = (person(&conn, "Lucia").id, person(&conn, "Paolo").id);
+        drop(conn);
+
+        let first = open(&path).unwrap();
+        first.execute_batch("BEGIN IMMEDIATE").unwrap();
+        first
+            .execute(
+                "UPDATE presenza SET macchina = macchina | 4 WHERE id = ?",
+                [lucia],
+            )
+            .unwrap();
+        let path2 = path.clone();
+        let handle = std::thread::spawn(move || {
+            let conn = open(&path2).unwrap();
+            toggle(&conn, Kind::Macchina, 2, paolo)
+        });
+        // lascia che la seconda connessione inizi la transazione e aspetti il lock
+        std::thread::sleep(Duration::from_millis(200));
+        first.execute_batch("COMMIT").unwrap();
+
+        assert_eq!(
+            handle.join().unwrap().unwrap(),
+            Toggled::CarTaken("Lucia".into())
+        );
+    }
+
+    /// Con il giorno già a posto non serve il lock di scrittura: chi legge non aspetta.
+    #[test]
+    fn daily_update_already_done_does_not_wait_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database.db");
+        let mut conn = open(&path).unwrap();
+        conn.execute_batch(CREATE_TABLES).unwrap();
+        daily_update(&mut conn, date("2026-12-07")).unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+
+        let writer = open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(daily_update(&mut conn, date("2026-12-07")).unwrap(), 0);
+        // il giorno dopo invece deve scrivere
+        assert!(daily_update(&mut conn, date("2026-12-08")).is_err());
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(daily_update(&mut conn, date("2026-12-08")).unwrap(), 1);
     }
 
     #[test]

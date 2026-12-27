@@ -14,7 +14,7 @@ oggi e i sei giorni successivi. Un solo programma sostituisce i tre script Pytho
 |---|---|
 | `GET /presenza` | la pagina: un bottone per persona, giorno e cosa (P pranzo, C cena, D dormire, M macchina, solo per chi ha `patente = 1`); verde sì, rosso no. Oggi il pranzo si chiude alle 12:00 e la cena alle 18:30; il dormire si cambia sempre, anche di notte. Sopra, il riepilogo (pranzo dalle 10 alle 15, cena fino alle 21, poi dormire fino alle 10 del mattino dopo; la macchina sempre). Si aggiorna da sola ogni minuto |
 | `GET /aggiorna` | `{"giorno": "AAAA-MM-GG", "presenze": [...]}`: il giorno in corso (comincia alle 10) e lo stato di tutti |
-| `POST /toggle` | `{"value": "pranzo-3-2"}` → inverte il pranzo fra 3 giorni della persona con id 2; risponde come `/aggiorna` |
+| `POST /toggle` | `{"value": "pranzo-3-2", "giorno": "AAAA-MM-GG"}` → inverte il pranzo fra 3 giorni della persona con id 2; risponde come `/aggiorna`. `giorno` (facoltativo) è il giorno in corso per la pagina: se intanto è cambiato risponde 409 e non cambia niente |
 | `POST /update` | `{"data": {"value": "pranzo-3-2"}}`, la richiesta della pagina di `app.py`: stessa cosa, risponde con un redirect a `/presenza` |
 | `GET /configurazione` | i **valori fissi** (link "⚙ Fissi" nella pagina): per ogni persona e giorno della settimana, se pranzo, cena, dormire e macchina sono sì da soli; e la patente |
 | `POST /default` | `{"id": 1, "kind": "dormire", "weekday": 0}` → inverte il dormire fisso del lunedì (0 = lunedì ... 6 = domenica) della persona 1, solo per i giorni nuovi |

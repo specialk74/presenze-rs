@@ -4,8 +4,9 @@
 //! - `GET  /presenza` → la pagina (tabella dei prossimi sette giorni)
 //! - `GET  /aggiorna` → `{"giorno": "AAAA-MM-GG", "presenze": [...]}`: il giorno in corso
 //!   (vedi [`day_of`]) e lo stato di tutti (la pagina lo richiede ogni minuto)
-//! - `POST /toggle` `{"value": "pranzo-3-2"}` → inverte pranzo, fra 3 giorni, della
-//!   persona con id 2; risponde come `/aggiorna`
+//! - `POST /toggle` `{"value": "pranzo-3-2", "giorno": "AAAA-MM-GG"}` → inverte pranzo, fra 3
+//!   giorni, della persona con id 2; risponde come `/aggiorna`. `giorno` (facoltativo) è il
+//!   giorno in corso per la pagina: se intanto è cambiato, 409 e non cambia niente
 //! - `POST /update` `{"data": {"value": "pranzo-3-2"}}` → come `/toggle`, ma risponde
 //!   con un redirect a `/presenza`, come `app.py` (per le pagine vecchie ancora aperte)
 //! - `GET  /configurazione` → la pagina dei valori fissi: per ogni persona i giorni della
@@ -95,19 +96,29 @@ struct Args {
 
 struct AppState {
     db_path: PathBuf,
+    daily_update: bool,
 }
 
 impl AppState {
-    /// Esegue `f` sul database, fuori dal runtime async (SQLite blocca).
+    /// Esegue `f` sul database, fuori dal runtime async (SQLite blocca). Se il server fa
+    /// scorrere i giorni, lo fa prima di ogni operazione: alle 10 la pagina non deve mai
+    /// dichiarare il giorno nuovo mentre i bit sono ancora quelli di ieri.
     async fn with_db<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, AppError> {
         let path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || f(&mut db::open(&path)?))
-            .await
-            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("database: {e}")))
+        let daily_update = self.daily_update;
+        tokio::task::spawn_blocking(move || {
+            let mut conn = db::open(&path)?;
+            if daily_update {
+                db::daily_update(&mut conn, day_of(Local::now().naive_local()))?;
+            }
+            f(&mut conn)
+        })
+        .await
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("database: {e}")))
     }
 }
 
@@ -133,17 +144,33 @@ fn parse_button(value: &str) -> Option<(Kind, u32, i64)> {
     Some((kind, day, id))
 }
 
-/// Inverte il bottone `value` e restituisce lo stato aggiornato.
-async fn toggle_button(st: &AppState, value: Option<&str>) -> Result<Vec<Person>, AppError> {
+/// Inverte il bottone `value` e restituisce lo stato aggiornato. `giorno` è il giorno in corso
+/// per chi ha premuto, se lo dice: il bottone conta i giorni da lì, quindi se non è più quello
+/// (pagina aperta da prima delle 10) non cambia niente.
+async fn toggle_button(
+    st: &AppState,
+    value: Option<&str>,
+    giorno: Option<&str>,
+) -> Result<Vec<Person>, AppError> {
     let value = value.ok_or_else(|| bad("manca 'value'"))?;
     let (kind, day, id) =
         parse_button(value).ok_or_else(|| bad(format!("bottone '{value}' non valido")))?;
+    let giorno = giorno.map(str::to_string);
     let (toggled, people) = st
         .with_db(move |c| {
+            if giorno.is_some_and(|g| g != today_iso()) {
+                return Ok(None);
+            }
             let toggled = db::toggle(c, kind, day, id)?;
-            Ok((toggled, db::load(c)?))
+            Ok(Some((toggled, db::load(c)?)))
         })
-        .await?;
+        .await?
+        .ok_or_else(|| {
+            AppError(
+                StatusCode::CONFLICT,
+                "è cominciato un giorno nuovo: controlla e riprova".into(),
+            )
+        })?;
     toggled_ok(toggled, id)?;
     if let Some(p) = people.iter().find(|p| p.id == id) {
         let now = if p.bits(kind) & (1 << day) != 0 {
@@ -160,9 +187,15 @@ fn no_cache(body: impl IntoResponse) -> Response {
     ([(header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
+/// Il giorno in corso, come lo vede la pagina (`giorno`).
+fn today_iso() -> String {
+    day_of(Local::now().naive_local())
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
 fn state_json(people: &[Person]) -> Value {
-    let today = day_of(Local::now().naive_local());
-    json!({ "giorno": today.format("%Y-%m-%d").to_string(), "presenze": people })
+    json!({ "giorno": today_iso(), "presenze": people })
 }
 
 async fn page(State(st): State<Arc<AppState>>) -> Result<Response, AppError> {
@@ -186,7 +219,7 @@ fn parse_json(body: &Bytes) -> Result<Value, AppError> {
 
 async fn toggle(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
     let req = parse_json(&body)?;
-    let people = toggle_button(&st, req["value"].as_str()).await?;
+    let people = toggle_button(&st, req["value"].as_str(), req["giorno"].as_str()).await?;
     Ok(no_cache(Json(state_json(&people))))
 }
 
@@ -429,7 +462,7 @@ async fn unlink_telegram(
 /// L'endpoint di `app.py`: stesso corpo e stesso redirect.
 async fn update(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, AppError> {
     let req = parse_json(&body)?;
-    toggle_button(&st, req["data"]["value"].as_str()).await?;
+    toggle_button(&st, req["data"]["value"].as_str(), None).await?;
     Ok(Redirect::to("/presenza").into_response())
 }
 
@@ -667,7 +700,7 @@ async fn main() -> anyhow::Result<()> {
         if telegram.is_some() { "sì" } else { "no" }
     );
     if let Some(tg) = &telegram {
-        tokio::spawn(tg.clone().run_bot(db_path.clone()));
+        tokio::spawn(tg.clone().run_bot(db_path.clone(), args.daily_update));
     }
     if args.daily_update || telegram.is_some() {
         let bg = Background {
@@ -684,9 +717,15 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("porta {}", args.port))?;
     tracing::info!("in ascolto su http://{addr}/presenza");
-    axum::serve(listener, app(Arc::new(AppState { db_path })))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    axum::serve(
+        listener,
+        app(Arc::new(AppState {
+            db_path,
+            daily_update: args.daily_update,
+        })),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
     Ok(())
 }
 
@@ -698,14 +737,24 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn setup() -> (tempfile::TempDir, Router) {
+    fn setup_with_daily_update(daily_update: bool) -> (tempfile::TempDir, Router) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("database.db");
         db::open(&path)
             .unwrap()
             .execute_batch(db::CREATE_TABLES)
             .unwrap();
-        (dir, app(Arc::new(AppState { db_path: path })))
+        (
+            dir,
+            app(Arc::new(AppState {
+                db_path: path,
+                daily_update,
+            })),
+        )
+    }
+
+    fn setup() -> (tempfile::TempDir, Router) {
+        setup_with_daily_update(false)
     }
 
     async fn call(
@@ -770,6 +819,56 @@ mod tests {
             call(&app, "GET", "/icon-192.png", "").await.0,
             StatusCode::OK
         );
+    }
+
+    /// Alle 10 il giorno nuovo non deve comparire prima che i bit siano stati fatti scorrere,
+    /// anche se il background non ha ancora fatto il suo giro.
+    #[tokio::test]
+    async fn days_roll_before_a_request() {
+        let (dir, app) = setup_with_daily_update(true);
+        let conn = db::open(&dir.path().join("database.db")).unwrap();
+        let today = day_of(Local::now().naive_local());
+        let yesterday = today - chrono::Duration::days(1);
+        conn.execute(
+            "INSERT INTO daily_update (id, day) VALUES (1, ?1)",
+            [yesterday.format("%Y-%m-%d").to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE presenza SET pranzo = 2, pranzoDefault = 0 WHERE name = 'Marco'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let v: Value = serde_json::from_str(&call(&app, "GET", "/aggiorna", "").await.2).unwrap();
+        assert_eq!(v["giorno"], today.format("%Y-%m-%d").to_string());
+        assert_eq!(v["presenze"][0]["pranzo"], 1);
+        // la richiesta dopo non fa scorrere di nuovo
+        let v: Value = serde_json::from_str(&call(&app, "GET", "/aggiorna", "").await.2).unwrap();
+        assert_eq!(v["presenze"][0]["pranzo"], 1);
+    }
+
+    /// Un tocco da una pagina rimasta al giorno prima non cambia niente.
+    #[tokio::test]
+    async fn toggle_from_a_stale_page() {
+        let (_dir, app) = setup();
+        let today = day_of(Local::now().naive_local());
+        let yesterday = (today - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let stale = json!({ "value": "cena-2-3", "giorno": yesterday }).to_string();
+        let (status, _, reply) = call(&app, "POST", "/toggle", &stale).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(reply.contains("giorno nuovo"));
+        let v: Value = serde_json::from_str(&call(&app, "GET", "/aggiorna", "").await.2).unwrap();
+        assert_eq!(v["presenze"][2]["cena"], 0);
+
+        let today = json!({ "value": "cena-2-3", "giorno": v["giorno"] }).to_string();
+        let (status, _, reply) = call(&app, "POST", "/toggle", &today).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(v["presenze"][2]["cena"], 4);
     }
 
     #[tokio::test]
